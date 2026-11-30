@@ -30,18 +30,25 @@ const all = (sql, params = []) => new Promise((resolve, reject) => {
   });
 });
 
-const ensureColumn = (tableName, columnName, definition) => {
+const ensureColumn = (tableName, columnName, definition) => new Promise((resolve) => {
   db.all(`PRAGMA table_info(${tableName})`, (err, rows) => {
     if (err) {
       console.error(`[DB Migration] Failed to inspect ${tableName}:`, err.message);
-      return;
+      return resolve();
     }
     const exists = rows.some((row) => row.name === columnName);
     if (!exists) {
-      db.run(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
+      db.run(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`, (alterErr) => {
+        if (alterErr) {
+          console.error(`[DB Migration] Failed to add ${tableName}.${columnName}:`, alterErr.message);
+        }
+        resolve();
+      });
+      return;
     }
+    resolve();
   });
-};
+});
 
 const ensureTokenVersionColumn = () => {
   db.all('PRAGMA table_info(users)', (err, rows) => {
@@ -87,6 +94,7 @@ db.serialize(() => {
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     token_version INTEGER NOT NULL DEFAULT 1,
+    public_key TEXT DEFAULT NULL,
     created_at TEXT DEFAULT (datetime('now'))
   )`);
 
@@ -95,6 +103,14 @@ db.serialize(() => {
     sender_id INTEGER NOT NULL,
     receiver_id INTEGER NOT NULL,
     message TEXT NOT NULL,
+    file_url TEXT DEFAULT NULL,
+    file_name TEXT DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'sent',
+    is_edited INTEGER DEFAULT 0,
+    is_deleted INTEGER DEFAULT 0,
+    transcript TEXT DEFAULT NULL,
+    is_encrypted INTEGER DEFAULT 0,
+    iv TEXT DEFAULT NULL,
     created_at TEXT DEFAULT (datetime('now')),
     FOREIGN KEY(sender_id) REFERENCES users(id),
     FOREIGN KEY(receiver_id) REFERENCES users(id)
@@ -125,6 +141,12 @@ db.serialize(() => {
     group_id INTEGER NOT NULL,
     sender_id INTEGER NOT NULL,
     message TEXT NOT NULL,
+    file_url TEXT DEFAULT NULL,
+    file_name TEXT DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'sent',
+    is_edited INTEGER DEFAULT 0,
+    is_deleted INTEGER DEFAULT 0,
+    transcript TEXT DEFAULT NULL,
     created_at TEXT DEFAULT (datetime('now')),
     FOREIGN KEY(group_id) REFERENCES groups(id),
     FOREIGN KEY(sender_id) REFERENCES users(id)
@@ -141,36 +163,40 @@ db.serialize(() => {
     FOREIGN KEY(contact_id) REFERENCES users(id)
   )`);
 
-  // File transfer support ke liye optional columns ensure karna
-  ensureColumn('messages', 'file_url', 'TEXT DEFAULT NULL');
-  ensureColumn('messages', 'file_name', 'TEXT DEFAULT NULL');
-  ensureColumn('group_messages', 'file_url', 'TEXT DEFAULT NULL');
-  ensureColumn('group_messages', 'file_name', 'TEXT DEFAULT NULL');
-
-  // Stage 1: Message status ticks, edit & soft-delete support
-  ensureColumn('messages', 'status', "TEXT NOT NULL DEFAULT 'sent'");
-  ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0');
-  ensureColumn('messages', 'is_deleted', 'INTEGER DEFAULT 0');
-  ensureColumn('group_messages', 'status', "TEXT NOT NULL DEFAULT 'sent'");
-  ensureColumn('group_messages', 'is_edited', 'INTEGER DEFAULT 0');
-  ensureColumn('group_messages', 'is_deleted', 'INTEGER DEFAULT 0');
-
-  // Stage 4: Voice note transcript support
-  ensureColumn('messages', 'transcript', 'TEXT DEFAULT NULL');
-  ensureColumn('group_messages', 'transcript', 'TEXT DEFAULT NULL');
-
-  // Stage 6: End-to-End Encryption (E2EE) columns
-  ensureColumn('users', 'public_key', 'TEXT DEFAULT NULL');
-  ensureColumn('messages', 'is_encrypted', 'INTEGER DEFAULT 0');
-  ensureColumn('messages', 'iv', 'TEXT DEFAULT NULL');
-
-  // Performance indexes for faster chat history, status ticks, and sidebar sorting
-  db.run('CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(receiver_id, status)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id, contact_id)');
-
   ensureTokenVersionColumn();
+
+  // Backward-compatible idempotent column migrations, followed by index creation
+  Promise.all([
+    ensureColumn('messages', 'file_url', 'TEXT DEFAULT NULL'),
+    ensureColumn('messages', 'file_name', 'TEXT DEFAULT NULL'),
+    ensureColumn('group_messages', 'file_url', 'TEXT DEFAULT NULL'),
+    ensureColumn('group_messages', 'file_name', 'TEXT DEFAULT NULL'),
+    ensureColumn('messages', 'status', "TEXT NOT NULL DEFAULT 'sent'"),
+    ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0'),
+    ensureColumn('messages', 'is_deleted', 'INTEGER DEFAULT 0'),
+    ensureColumn('group_messages', 'status', "TEXT NOT NULL DEFAULT 'sent'"),
+    ensureColumn('group_messages', 'is_edited', 'INTEGER DEFAULT 0'),
+    ensureColumn('group_messages', 'is_deleted', 'INTEGER DEFAULT 0'),
+    ensureColumn('messages', 'transcript', 'TEXT DEFAULT NULL'),
+    ensureColumn('group_messages', 'transcript', 'TEXT DEFAULT NULL'),
+    ensureColumn('users', 'public_key', 'TEXT DEFAULT NULL'),
+    ensureColumn('messages', 'is_encrypted', 'INTEGER DEFAULT 0'),
+    ensureColumn('messages', 'iv', 'TEXT DEFAULT NULL'),
+  ]).then(() => {
+    const indexes = [
+      'CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(receiver_id, status)',
+      'CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id, contact_id)',
+    ];
+    indexes.forEach((sql) => {
+      db.run(sql, (idxErr) => {
+        if (idxErr) {
+          console.error('[DB Index Error]:', idxErr.message);
+        }
+      });
+    });
+  });
 });
 
 module.exports = { db, run, get, all };
