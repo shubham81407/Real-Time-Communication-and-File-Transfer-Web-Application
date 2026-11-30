@@ -640,6 +640,12 @@ body {
 .send-btn:hover {
   background: var(--primary-dark);
 }
+.send-btn:disabled,
+.attach-btn.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
 .attach-btn {
   padding: 8px 12px;
   border-radius: 50%;

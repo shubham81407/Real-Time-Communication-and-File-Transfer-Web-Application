@@ -42,6 +42,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
   const messageSendBtn = messageForm.querySelector(".send-btn");
+  const fileInput = document.getElementById("file-input");
+  const attachBtn = messageForm.querySelector(".attach-btn");
   const appNotice = document.getElementById("app-notice");
   const createGroupDialog = document.getElementById("create-group-dialog");
   const createGroupForm = document.getElementById("create-group-form");
@@ -61,6 +63,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentUser = null; // logged-in user: { id, username, email, ... }
   let activeChat = null; // jis user se abhi chat khuli hai: { id, username }
   let activeGroup = null; // Agar group select ho: { id, name }
+  let activeChatType = null;
   let userGroups = []; // User ke saare groups
   let allUsers = []; // /api/users se aaye baaki saare users
   let onlineUserIds = []; // server ne jo online users ki id list bheji
@@ -313,9 +316,17 @@ document.addEventListener("DOMContentLoaded", () => {
     lastMessages[userId] = { text: text, time: formatTime(createdAt) };
   }
 
-  // Chat header (naam, avatar, online/offline) ko activeChat ke hisaab se update karo.
+  // Chat header ko active chat type ke hisaab se update karo.
   function updateChatHeader() {
-    if (!activeChat) {
+    if (activeChatType === "group" && activeGroup) {
+      chatName.textContent = "👥 " + activeGroup.name;
+      chatAvatar.textContent = "👥";
+      chatAvatar.className = "avatar avatar-purple";
+      chatStatus.textContent = "Group Chat";
+      chatStatus.classList.remove("online");
+      return;
+    }
+    if (activeChatType !== "private" || !activeChat) {
       chatName.textContent = "Select a chat";
       chatAvatar.textContent = "?";
       chatAvatar.className = "avatar avatar-blue";
@@ -336,6 +347,9 @@ document.addEventListener("DOMContentLoaded", () => {
   function setInputEnabled(enabled) {
     messageInput.disabled = !enabled;
     messageSendBtn.disabled = !enabled;
+    fileInput.disabled = !enabled;
+    attachBtn.classList.toggle("disabled", !enabled);
+    attachBtn.setAttribute("aria-disabled", String(!enabled));
   }
 
   async function restoreSession() {
@@ -429,7 +443,9 @@ document.addEventListener("DOMContentLoaded", () => {
       userGroups.forEach(group => {
         const li = document.createElement("li");
         li.className = "conversation-item";
-        if (activeGroup && activeGroup.id === group.id) li.classList.add("active");
+        if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(group.id)) {
+          li.classList.add("active");
+        }
 
         const avatar = document.createElement("div");
         avatar.className = "avatar avatar-purple";
@@ -448,7 +464,9 @@ document.addEventListener("DOMContentLoaded", () => {
         info.appendChild(last);
         li.appendChild(avatar);
         li.appendChild(info);
-        li.addEventListener("click", () => selectGroupChat(group));
+        li.addEventListener("click", (event) => {
+          if (event.target.closest(".conversation-item") === li) selectGroupChat(group);
+        });
         conversationList.appendChild(li);
       });
 
@@ -541,6 +559,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Sidebar se kisi user par click: use active chat partner banao.
   function selectChat(user) {
     activeChat = user;
+    activeGroup = null;
+    activeChatType = "private";
     unreadCounts[user.id] = 0; // is chat ke unread messages ab padh liye
 
     updateChatHeader();
@@ -563,12 +583,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // State reset karo (pichle user ka data bacha na rahe)
     activeChat = null;
+    activeGroup = null;
+    activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
     Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
     Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
     searchInput.value = "";
-    activeGroup = null;
     userGroups = [];
 
     // Dashboard dikhao
@@ -594,6 +615,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     currentUser = null;
     activeChat = null;
+    activeGroup = null;
+    activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
 
@@ -644,7 +667,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // "receive_private_message": kisi ne mujhe message bheja.
   socket.on("receive_private_message", (msg) => {
     const fromId = msg.sender_id;
-    const isOpenChat = activeChat && Number(activeChat.id) === Number(fromId);
+    const isOpenChat = activeChatType === "private" && activeChat && Number(activeChat.id) === Number(fromId);
 
     if (isOpenChat) {
       // Wahi chat khuli hai to seedha bubble add karo (real-time)
@@ -662,7 +685,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Bubble yahin dikhate hain (send par nahi) taaki sirf wahi message dikhe jo sach me save hua.
   socket.on("message_sent_confirm", (msg) => {
     const toId = msg.receiver_id;
-    if (activeChat && Number(activeChat.id) === Number(toId)) {
+    if (activeChatType === "private" && activeChat && Number(activeChat.id) === Number(toId)) {
       addMessageBubble(msg, "sent");
     }
     setLastMessage(toId, "You: " + messagePreview(msg.message), msg.created_at);
@@ -676,7 +699,11 @@ document.addEventListener("DOMContentLoaded", () => {
     event.preventDefault(); // page reload rokna
 
     const text = messageInput.value.trim();
-    if (text === "" || (!activeChat && !activeGroup) || !currentUser) return;
+    if (text === "" || !currentUser) return;
+
+    const isGroupChat = activeChatType === "group" && activeGroup && !activeChat;
+    const isPrivateChat = activeChatType === "private" && activeChat && !activeGroup;
+    if (!isGroupChat && !isPrivateChat) return;
 
     if (!socket.connected) {
       showNotice("Server connection is unavailable. Reconnecting...", "error");
@@ -684,7 +711,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // 1. Agar Group Chat open hai
-    if (activeGroup) {
+    if (isGroupChat) {
       socket.emit("send_group_message", {
         group_id: activeGroup.id,
         sender_id: currentUser.id,
@@ -692,7 +719,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     } 
     // 2. Agar Private One-to-One Chat open hai
-    else if (activeChat) {
+    else if (isPrivateChat) {
       socket.emit("send_private_message", {
         sender_id: currentUser.id,
         receiver_id: activeChat.id,
@@ -706,7 +733,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Group message receive hone par
   socket.on("receive_group_message", (msg) => {
-    if (activeGroup && Number(activeGroup.id) === Number(msg.group_id)) {
+    if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(msg.group_id)) {
       const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
       addGroupMessageBubble(msg, type);
     }
@@ -808,12 +835,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Search bar: type karte hi list filter (renderUserList search text khud padh leta hai)
   searchInput.addEventListener("input", renderUserList);
 
-  const fileInput = document.getElementById("file-input");
-
   // File upload handler: selected file ko server par upload karke message ke roop me bhej do.
   async function handleFileSelection(event) {
     const file = event.target.files && event.target.files[0];
-    if (!file || (!activeChat && !activeGroup) || !currentUser) {
+    const isGroupChat = activeChatType === "group" && activeGroup && !activeChat;
+    const isPrivateChat = activeChatType === "private" && activeChat && !activeGroup;
+    const targetGroup = isGroupChat ? activeGroup : null;
+    const targetChat = isPrivateChat ? activeChat : null;
+    if (!file || (!isGroupChat && !isPrivateChat) || !currentUser) {
       if (fileInput) fileInput.value = "";
       return;
     }
@@ -845,16 +874,16 @@ document.addEventListener("DOMContentLoaded", () => {
         fileSize,
       });
 
-      if (activeGroup) {
+      if (targetGroup) {
         socket.emit("send_group_message", {
-          group_id: activeGroup.id,
+          group_id: targetGroup.id,
           sender_id: currentUser.id,
           message: fileMessage
         });
-      } else if (activeChat) {
+      } else if (targetChat) {
         socket.emit("send_private_message", {
           sender_id: currentUser.id,
-          receiver_id: activeChat.id,
+          receiver_id: targetChat.id,
           message: fileMessage
         });
       }
@@ -967,16 +996,14 @@ document.addEventListener("DOMContentLoaded", () => {
   async function selectGroupChat(group) {
     activeChat = null;
     activeGroup = group;
+    activeChatType = "group";
 
-    chatName.textContent = "👥 " + group.name;
-    chatAvatar.textContent = "👥";
-    chatAvatar.className = "avatar avatar-purple";
-    chatStatus.textContent = "Group Chat";
-    chatStatus.classList.remove("online");
-
+    updateChatHeader();
     setInputEnabled(true);
     showFeedPlaceholder("Group messages load ho rahe hain...");
     renderUserList();
+    chatView.classList.add("chat-open");
+    messageInput.focus();
 
     socket.emit("join_group", group.id);
 
@@ -984,6 +1011,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch(`/api/groups/${group.id}/messages`, { credentials: "same-origin" });
       if (!res.ok) throw new Error("Group messages could not be loaded.");
       const messages = await res.json();
+
+      if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(group.id)) return;
 
       messageFeed.textContent = "";
       if (!messages || messages.length === 0) {
@@ -997,7 +1026,9 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       scrollToBottom();
     } catch (err) {
-      showFeedPlaceholder(err.message || "Group messages could not be loaded.");
+      if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(group.id)) {
+        showFeedPlaceholder(err.message || "Group messages could not be loaded.");
+      }
     }
   }
 
