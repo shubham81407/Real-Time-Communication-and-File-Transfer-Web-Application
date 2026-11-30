@@ -51,11 +51,17 @@ const allowedFileTypes = {
   '.gif': ['image/gif'],
   '.jpeg': ['image/jpeg'],
   '.jpg': ['image/jpeg'],
+  '.m4a': ['audio/mp4', 'audio/x-m4a'],
+  '.mp3': ['audio/mpeg', 'audio/mp3'],
+  '.mp4': ['audio/mp4', 'video/mp4'],
+  '.ogg': ['audio/ogg', 'application/ogg'],
   '.pdf': ['application/pdf'],
   '.png': ['image/png'],
   '.ppt': ['application/vnd.ms-powerpoint'],
   '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
   '.txt': ['text/plain'],
+  '.wav': ['audio/wav', 'audio/wave', 'audio/x-wav'],
+  '.webm': ['audio/webm', 'video/webm'],
   '.webp': ['image/webp'],
   '.xls': ['application/vnd.ms-excel'],
   '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
@@ -77,9 +83,10 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const extension = path.extname(file.originalname).toLowerCase();
+    const mimeType = String(file.mimetype || '').toLowerCase().split(';')[0].trim();
     const allowedMimeTypes = allowedFileTypes[extension];
-    if (!allowedMimeTypes || !allowedMimeTypes.includes(file.mimetype.toLowerCase())) {
-      const error = new Error('Unsupported file type. Use a supported image or document format.');
+    if (!allowedMimeTypes || !allowedMimeTypes.includes(mimeType)) {
+      const error = new Error('Unsupported file type. Use a supported image, audio, or document format.');
       error.code = 'LIMIT_UNEXPECTED_FILE_TYPE';
       return cb(error);
     }
@@ -102,6 +109,14 @@ async function hasValidFileSignature(file) {
   if (extension === '.jpg' || extension === '.jpeg') return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
   if (extension === '.gif') return ['GIF87a', 'GIF89a'].includes(header.toString('ascii', 0, 6));
   if (extension === '.webp') return header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP';
+  if (extension === '.webm') return bytesRead >= 4 && header.subarray(0, 4).equals(Buffer.from('1a45dfa3', 'hex'));
+  if (extension === '.ogg') return bytesRead >= 4 && header.toString('ascii', 0, 4) === 'OggS';
+  if (extension === '.wav') return bytesRead >= 12 && header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WAVE';
+  if (extension === '.mp4' || extension === '.m4a') return bytesRead >= 8 && header.toString('ascii', 4, 8) === 'ftyp';
+  if (extension === '.mp3') {
+    return (bytesRead >= 3 && header.toString('ascii', 0, 3) === 'ID3') ||
+           (bytesRead >= 2 && header[0] === 0xff && (header[1] & 0xe0) === 0xe0);
+  }
   if (extension === '.pdf') return header.toString('ascii', 0, 5) === '%PDF-';
   if (['.doc', '.ppt', '.xls'].includes(extension)) {
     return header.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'));

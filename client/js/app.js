@@ -60,6 +60,24 @@ document.addEventListener("DOMContentLoaded", () => {
   const messageSendBtn = messageForm.querySelector(".send-btn");
   const fileInput = document.getElementById("file-input");
   const attachBtn = messageForm.querySelector(".attach-btn");
+  const cameraBtn = document.getElementById("camera-btn");
+  const micBtn = document.getElementById("mic-btn");
+  const voiceRecordingBar = document.getElementById("voice-recording-bar");
+  const recordingTimer = document.getElementById("recording-timer");
+  const cancelRecordBtn = document.getElementById("cancel-record-btn");
+  const sendRecordBtn = document.getElementById("send-record-btn");
+  const cameraDialog = document.getElementById("camera-dialog");
+  const cameraVideo = document.getElementById("camera-video");
+  const cameraPreview = document.getElementById("camera-preview");
+  const cameraCanvas = document.getElementById("camera-canvas");
+  const switchCameraBtn = document.getElementById("switch-camera-btn");
+  const captureSnapBtn = document.getElementById("capture-snap-btn");
+  const retakeSnapBtn = document.getElementById("retake-snap-btn");
+  const sendSnapBtn = document.getElementById("send-snap-btn");
+  const closeCameraBtn = document.getElementById("close-camera-btn");
+  const imageLightboxDialog = document.getElementById("image-lightbox-dialog");
+  const lightboxImage = document.getElementById("lightbox-image");
+  const closeLightboxBtn = document.getElementById("close-lightbox-btn");
   const appNotice = document.getElementById("app-notice");
   const createGroupDialog = document.getElementById("create-group-dialog");
   const createGroupForm = document.getElementById("create-group-form");
@@ -246,6 +264,7 @@ document.addEventListener("DOMContentLoaded", () => {
           url,
           fileName: typeof attachment.fileName === "string" ? attachment.fileName.slice(0, 255) : "Shared file",
           fileSize: Number(attachment.fileSize) || 0,
+          fileType: typeof attachment.fileType === "string" ? attachment.fileType : "",
         };
       } catch (error) {
         return null;
@@ -272,10 +291,24 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function createAttachmentElement(attachment) {
+    const fileName = attachment.fileName.replace(/[\\/\0]/g, "_");
+    const fileType = (attachment.fileType || "").toLowerCase();
+    const isAudio = /\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || fileType.startsWith("audio/");
+    const isImage = /\.(png|jpe?g|gif|webp)$/i.test(attachment.url) || fileType.startsWith("image/");
+
+    if (isAudio) {
+      const wrap = document.createElement("div");
+      wrap.className = "audio-message";
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.src = attachment.url;
+      wrap.appendChild(audio);
+      return wrap;
+    }
+
     const wrap = document.createElement("div");
     wrap.className = "file-message";
-    const fileName = attachment.fileName.replace(/[\\/\0]/g, "_");
-    const isImage = /\.(png|jpe?g|gif|webp)$/i.test(attachment.url);
 
     if (isImage) {
       const image = document.createElement("img");
@@ -283,6 +316,12 @@ document.addEventListener("DOMContentLoaded", () => {
       image.src = attachment.url;
       image.alt = fileName;
       image.loading = "lazy";
+      image.addEventListener("click", () => {
+        if (lightboxImage && imageLightboxDialog) {
+          lightboxImage.src = attachment.url;
+          imageLightboxDialog.showModal();
+        }
+      });
       wrap.appendChild(image);
     }
 
@@ -307,7 +346,16 @@ document.addEventListener("DOMContentLoaded", () => {
       return messagePreview(msgOrText.message);
     }
     const attachment = parseAttachment(msgOrText);
-    if (attachment) return `File: ${attachment.fileName}`;
+    if (attachment) {
+      const ft = (attachment.fileType || "").toLowerCase();
+      if (/\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || ft.startsWith("audio/")) {
+        return "🎤 Voice note";
+      }
+      if (/\.(png|jpe?g|gif|webp)$/i.test(attachment.url) || ft.startsWith("image/")) {
+        return "📷 Photo";
+      }
+      return `File: ${attachment.fileName}`;
+    }
     return String(msgOrText || "").slice(0, 100);
   }
 
@@ -557,6 +605,8 @@ document.addEventListener("DOMContentLoaded", () => {
     messageInput.disabled = !enabled;
     messageSendBtn.disabled = !enabled;
     fileInput.disabled = !enabled;
+    if (cameraBtn) cameraBtn.disabled = !enabled;
+    if (micBtn) micBtn.disabled = !enabled;
     attachBtn.classList.toggle("disabled", !enabled);
     attachBtn.setAttribute("aria-disabled", String(!enabled));
   }
@@ -853,6 +903,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Logout par: socket band, state clear, localStorage clear, login screen.
   async function endSession() {
+    shouldSendRecording = false;
+    if (typeof mediaRecorder !== "undefined" && mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+    }
+    if (typeof stopMicStream === "function") stopMicStream();
+    if (typeof stopCameraStream === "function") stopCameraStream();
+    if (cameraDialog && cameraDialog.open) cameraDialog.close();
+
     socket.disconnect(); // WebSocket connection band; server is user ko offline maan lega
 
     currentUser = null;
@@ -1602,6 +1660,48 @@ document.addEventListener("DOMContentLoaded", () => {
   // Search bar: type karte hi list filter (renderUserList search text khud padh leta hai)
   searchInput.addEventListener("input", renderUserList);
 
+  // Shared upload helper for files, voice notes, and camera snaps
+  async function uploadAndSendFile(fileBlob, fileName, targetGroup, targetChat, noticeLabel = "File uploaded and shared.") {
+    const formData = new FormData();
+    formData.append("file", fileBlob, fileName);
+
+    showNotice("Uploading...", "info");
+
+    const response = await fetch("/api/upload", {
+      method: "POST",
+      credentials: "same-origin",
+      body: formData,
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || "Upload failed");
+    }
+
+    const fileMessage = "chat-attachment:" + JSON.stringify({
+      type: "file",
+      url: data.fileUrl || "",
+      fileName: data.fileName || fileName,
+      fileSize: data.fileSize || fileBlob.size || 0,
+      fileType: data.fileType || fileBlob.type || "",
+    });
+
+    if (targetGroup) {
+      socket.emit("send_group_message", {
+        group_id: targetGroup.id,
+        sender_id: currentUser.id,
+        message: fileMessage,
+      });
+    } else if (targetChat) {
+      socket.emit("send_private_message", {
+        sender_id: currentUser.id,
+        receiver_id: targetChat.id,
+        message: fileMessage,
+      });
+    }
+    showNotice(noticeLabel, "success");
+  }
+
   // File upload handler: selected file ko server par upload karke message ke roop me bhej do.
   async function handleFileSelection(event) {
     const file = event.target.files && event.target.files[0];
@@ -1614,47 +1714,8 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    const formData = new FormData();
-    formData.append("file", file);
-
-    showNotice("Uploading file...", "info");
-
     try {
-      const response = await fetch("/api/upload", {
-        method: "POST",
-        credentials: "same-origin",
-        body: formData
-      });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "File upload failed");
-      }
-
-      const fileUrl = data.fileUrl || "";
-      const fileName = data.fileName || file.name;
-      const fileSize = data.fileSize || file.size;
-      const fileMessage = "chat-attachment:" + JSON.stringify({
-        type: "file",
-        url: fileUrl,
-        fileName,
-        fileSize,
-      });
-
-      if (targetGroup) {
-        socket.emit("send_group_message", {
-          group_id: targetGroup.id,
-          sender_id: currentUser.id,
-          message: fileMessage
-        });
-      } else if (targetChat) {
-        socket.emit("send_private_message", {
-          sender_id: currentUser.id,
-          receiver_id: targetChat.id,
-          message: fileMessage
-        });
-      }
-      showNotice("File uploaded and shared.", "success");
+      await uploadAndSendFile(file, file.name, targetGroup, targetChat);
     } catch (error) {
       showNotice(error.message || "File upload failed.", "error");
     } finally {
@@ -1664,6 +1725,293 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (fileInput) {
     fileInput.addEventListener("change", handleFileSelection);
+  }
+
+  // ==========================================
+  // VOICE NOTE RECORDING (MediaRecorder)
+  // ==========================================
+  let mediaRecorder = null;
+  let micStream = null;
+  let audioChunks = [];
+  let recordingInterval = null;
+  let recordingSeconds = 0;
+  let shouldSendRecording = false;
+  let recordTargetGroup = null;
+  let recordTargetChat = null;
+
+  function formatRecordingTime(totalSeconds) {
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = String(totalSeconds % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  }
+
+  function stopMicStream() {
+    clearInterval(recordingInterval);
+    recordingInterval = null;
+    if (micStream) {
+      micStream.getTracks().forEach((track) => track.stop());
+      micStream = null;
+    }
+    if (voiceRecordingBar) voiceRecordingBar.classList.add("hidden");
+    if (messageForm) messageForm.classList.remove("hidden");
+  }
+
+  if (micBtn) {
+    micBtn.addEventListener("click", async () => {
+      if (!currentUser) return;
+      const isGroupChat = activeChatType === "group" && activeGroup && !activeChat;
+      const isPrivateChat = activeChatType === "private" && activeChat && !activeGroup;
+      if (!isGroupChat && !isPrivateChat) return;
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+        showNotice("Voice recording is not supported in this browser.", "error");
+        return;
+      }
+
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        showNotice("Microphone permission denied or no microphone found.", "error");
+        return;
+      }
+
+      recordTargetGroup = isGroupChat ? activeGroup : null;
+      recordTargetChat = isPrivateChat ? activeChat : null;
+      audioChunks = [];
+      shouldSendRecording = false;
+      recordingSeconds = 0;
+
+      const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+      const supportedType = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
+
+      try {
+        mediaRecorder = supportedType ? new MediaRecorder(micStream, { mimeType: supportedType }) : new MediaRecorder(micStream);
+      } catch (err) {
+        stopMicStream();
+        showNotice("Could not start audio recorder.", "error");
+        return;
+      }
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        const mimeType = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
+        const chunksCopy = audioChunks.slice();
+        const sendFlag = shouldSendRecording;
+        const targetGroup = recordTargetGroup;
+        const targetChat = recordTargetChat;
+        stopMicStream();
+
+        if (!sendFlag || chunksCopy.length === 0) return;
+
+        let ext = "webm";
+        if (mimeType.includes("ogg")) ext = "ogg";
+        else if (mimeType.includes("mp4")) ext = "mp4";
+        else if (mimeType.includes("wav")) ext = "wav";
+
+        const blob = new Blob(chunksCopy, { type: mimeType });
+        try {
+          await uploadAndSendFile(blob, `voice-note-${Date.now()}.${ext}`, targetGroup, targetChat, "Voice note sent.");
+        } catch (err) {
+          showNotice(err.message || "Voice note upload failed.", "error");
+        }
+      };
+
+      mediaRecorder.start();
+      if (recordingTimer) recordingTimer.textContent = "Recording... 0:00";
+      if (messageForm) messageForm.classList.add("hidden");
+      if (voiceRecordingBar) voiceRecordingBar.classList.remove("hidden");
+
+      recordingInterval = setInterval(() => {
+        recordingSeconds += 1;
+        if (recordingTimer) recordingTimer.textContent = `Recording... ${formatRecordingTime(recordingSeconds)}`;
+      }, 1000);
+    });
+  }
+
+  if (cancelRecordBtn) {
+    cancelRecordBtn.addEventListener("click", () => {
+      shouldSendRecording = false;
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      } else {
+        stopMicStream();
+      }
+    });
+  }
+
+  if (sendRecordBtn) {
+    sendRecordBtn.addEventListener("click", () => {
+      shouldSendRecording = true;
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      } else {
+        stopMicStream();
+      }
+    });
+  }
+
+  // ==========================================
+  // INSTANT SNAP CAMERA MODAL
+  // ==========================================
+  let cameraStream = null;
+  let cameraFacingMode = "user";
+  let capturedSnapBlob = null;
+  let capturedPreviewUrl = null;
+  let snapTargetGroup = null;
+  let snapTargetChat = null;
+
+  function clearSnapPreview() {
+    if (capturedPreviewUrl) {
+      URL.revokeObjectURL(capturedPreviewUrl);
+      capturedPreviewUrl = null;
+    }
+    capturedSnapBlob = null;
+    if (cameraPreview) {
+      cameraPreview.removeAttribute("src");
+      cameraPreview.classList.add("hidden");
+    }
+    if (cameraVideo) cameraVideo.classList.remove("hidden");
+    if (switchCameraBtn) switchCameraBtn.classList.remove("hidden");
+    if (captureSnapBtn) captureSnapBtn.classList.remove("hidden");
+    if (retakeSnapBtn) retakeSnapBtn.classList.add("hidden");
+    if (sendSnapBtn) sendSnapBtn.classList.add("hidden");
+  }
+
+  function stopCameraStream() {
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((track) => track.stop());
+      cameraStream = null;
+    }
+    if (cameraVideo) cameraVideo.srcObject = null;
+    clearSnapPreview();
+  }
+
+  async function startCameraStream() {
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((track) => track.stop());
+      cameraStream = null;
+    }
+    clearSnapPreview();
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera is not supported in this browser.");
+    }
+
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: cameraFacingMode },
+      audio: false,
+    });
+    if (cameraVideo) {
+      cameraVideo.srcObject = cameraStream;
+      await cameraVideo.play().catch(() => {});
+    }
+  }
+
+  if (cameraBtn && cameraDialog) {
+    cameraBtn.addEventListener("click", async () => {
+      if (!currentUser) return;
+      const isGroupChat = activeChatType === "group" && activeGroup && !activeChat;
+      const isPrivateChat = activeChatType === "private" && activeChat && !activeGroup;
+      if (!isGroupChat && !isPrivateChat) return;
+
+      snapTargetGroup = isGroupChat ? activeGroup : null;
+      snapTargetChat = isPrivateChat ? activeChat : null;
+      cameraFacingMode = "user";
+
+      cameraDialog.showModal();
+      try {
+        await startCameraStream();
+      } catch (err) {
+        stopCameraStream();
+        cameraDialog.close();
+        showNotice("Camera permission denied or no camera available.", "error");
+      }
+    });
+  }
+
+  if (switchCameraBtn) {
+    switchCameraBtn.addEventListener("click", async () => {
+      cameraFacingMode = cameraFacingMode === "user" ? "environment" : "user";
+      try {
+        await startCameraStream();
+      } catch (err) {
+        showNotice("Could not switch camera.", "error");
+      }
+    });
+  }
+
+  if (captureSnapBtn) {
+    captureSnapBtn.addEventListener("click", () => {
+      if (!cameraVideo || !cameraCanvas || !cameraVideo.videoWidth) return;
+      cameraCanvas.width = cameraVideo.videoWidth;
+      cameraCanvas.height = cameraVideo.videoHeight;
+      const ctx = cameraCanvas.getContext("2d");
+      ctx.drawImage(cameraVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
+
+      cameraCanvas.toBlob((blob) => {
+        if (!blob) {
+          showNotice("Could not capture image.", "error");
+          return;
+        }
+        capturedSnapBlob = blob;
+        capturedPreviewUrl = URL.createObjectURL(blob);
+        if (cameraPreview) {
+          cameraPreview.src = capturedPreviewUrl;
+          cameraPreview.classList.remove("hidden");
+        }
+        if (cameraVideo) cameraVideo.classList.add("hidden");
+        if (switchCameraBtn) switchCameraBtn.classList.add("hidden");
+        if (captureSnapBtn) captureSnapBtn.classList.add("hidden");
+        if (retakeSnapBtn) retakeSnapBtn.classList.remove("hidden");
+        if (sendSnapBtn) sendSnapBtn.classList.remove("hidden");
+      }, "image/jpeg", 0.9);
+    });
+  }
+
+  if (retakeSnapBtn) {
+    retakeSnapBtn.addEventListener("click", () => {
+      clearSnapPreview();
+    });
+  }
+
+  if (sendSnapBtn) {
+    sendSnapBtn.addEventListener("click", async () => {
+      if (!capturedSnapBlob) return;
+      const blobToUpload = capturedSnapBlob;
+      const targetGroup = snapTargetGroup;
+      const targetChat = snapTargetChat;
+
+      sendSnapBtn.disabled = true;
+      try {
+        await uploadAndSendFile(blobToUpload, `snap-${Date.now()}.jpg`, targetGroup, targetChat, "Snap sent.");
+        stopCameraStream();
+        if (cameraDialog) cameraDialog.close();
+      } catch (err) {
+        showNotice(err.message || "Snap upload failed.", "error");
+      } finally {
+        sendSnapBtn.disabled = false;
+      }
+    });
+  }
+
+  if (closeCameraBtn && cameraDialog) {
+    closeCameraBtn.addEventListener("click", () => {
+      stopCameraStream();
+      cameraDialog.close();
+    });
+    cameraDialog.addEventListener("cancel", () => {
+      stopCameraStream();
+    });
+  }
+
+  if (closeLightboxBtn && imageLightboxDialog) {
+    closeLightboxBtn.addEventListener("click", () => imageLightboxDialog.close());
+    imageLightboxDialog.addEventListener("click", (e) => {
+      if (e.target === imageLightboxDialog) imageLightboxDialog.close();
+    });
   }
 
   // ==========================================

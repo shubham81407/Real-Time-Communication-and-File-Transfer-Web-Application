@@ -358,10 +358,24 @@
             placeholder="Type a message..."
             autocomplete="off"
           />
-          <button type="submit" class="send-btn" title="Send">➤</button>
+          <button type="button" id="camera-btn" class="media-action-btn" title="Take Snap" aria-label="Take Snap">📷</button>
+          <button type="button" id="mic-btn" class="media-action-btn" title="Record Voice Note" aria-label="Record Voice Note">🎤</button>
           <label for="file-input" class="attach-btn" title="Attach File">📎</label>
-          <input type="file" id="file-input" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.ppt,.pptx,.xls,.xlsx" style="display: none;" />
+          <input type="file" id="file-input" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.webm,.ogg,.mp3,.wav,.m4a" style="display: none;" />
+          <button type="submit" class="send-btn" title="Send">➤</button>
         </form>
+
+        <!-- Voice recording bar (shown while recording) -->
+        <div id="voice-recording-bar" class="voice-recording-bar hidden">
+          <div class="recording-status">
+            <span class="recording-dot"></span>
+            <span id="recording-timer">Recording... 0:00</span>
+          </div>
+          <div class="recording-actions">
+            <button type="button" id="cancel-record-btn" class="secondary-btn danger-outline-btn">Cancel</button>
+            <button type="button" id="send-record-btn" class="btn-primary recording-send-btn">Send</button>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -441,6 +455,34 @@
           <button type="button" id="close-manage-group-btn" class="secondary-btn">Close</button>
         </div>
       </div>
+    </dialog>
+
+    <dialog id="camera-dialog" class="group-dialog camera-dialog">
+      <div class="group-form">
+        <header class="group-form-header">
+          <h2>Instant Snap Camera</h2>
+          <p>Capture a photo and send it right away.</p>
+        </header>
+
+        <div class="camera-stage">
+          <video id="camera-video" autoplay playsinline muted></video>
+          <img id="camera-preview" class="hidden" alt="Captured snap preview" />
+          <canvas id="camera-canvas" class="hidden"></canvas>
+        </div>
+
+        <div class="camera-actions">
+          <button type="button" id="switch-camera-btn" class="secondary-btn">Switch Camera</button>
+          <button type="button" id="capture-snap-btn" class="btn-primary">Capture</button>
+          <button type="button" id="retake-snap-btn" class="secondary-btn hidden">Retake</button>
+          <button type="button" id="send-snap-btn" class="btn-primary hidden">Send Snap</button>
+          <button type="button" id="close-camera-btn" class="secondary-btn">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="image-lightbox-dialog" class="image-lightbox">
+      <button type="button" id="close-lightbox-btn" class="lightbox-close-btn" aria-label="Close image">✕</button>
+      <img id="lightbox-image" alt="Full size snap" />
     </dialog>
 
     <!-- JS file sabse neeche, taaki pehle saara HTML ban jaye, phir JS usse access kare. -->
