@@ -136,7 +136,7 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', message: 'Server is running', timestamp: new Date().toISOString() });
 });
 
-// 1. All Users API (Sidebar ke liye)
+// 1. All Users API (Group creation ke liye)
 app.get('/api/users', authenticateToken, async (req, res) => {
   try {
     const currentUserId = Number(req.user.id);
@@ -158,6 +158,143 @@ app.get('/api/users', authenticateToken, async (req, res) => {
   } catch (err) {
     console.error('[API Error] Users fetch failed:', err.message);
     res.status(500).json({ error: 'Database error fetching users' });
+  }
+});
+
+// 1b. Search Users API (Add Contact modal ke liye)
+app.get('/api/users/search', authenticateToken, async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const currentUserId = Number(req.user.id);
+  if (!q) {
+    return res.json([]);
+  }
+
+  const pattern = `%${q}%`;
+  try {
+    const rows = await all(
+      `SELECT
+        u.id,
+        u.username,
+        u.email,
+        EXISTS(
+          SELECT 1 FROM contacts c
+          WHERE c.user_id = ? AND c.contact_id = u.id
+        ) AS is_contact
+       FROM users u
+       WHERE u.id != ? AND (u.username LIKE ? OR u.email LIKE ?)
+       ORDER BY u.username ASC
+       LIMIT 20`,
+      [currentUserId, currentUserId, pattern, pattern]
+    );
+    res.json(rows || []);
+  } catch (err) {
+    console.error('[API Error] User search failed:', err.message);
+    res.status(500).json({ error: 'Database error searching users' });
+  }
+});
+
+// 1c. Contacts List API (Sidebar ke liye - sirf added contacts)
+app.get('/api/contacts/:userId', authenticateToken, async (req, res) => {
+  const requestedUserId = Number(req.params.userId);
+  const currentUserId = Number(req.user.id);
+
+  if (requestedUserId !== currentUserId) {
+    return res.status(403).json({ error: 'You can only view your own contacts.' });
+  }
+
+  try {
+    const rows = await all(
+      `SELECT
+        u.id,
+        u.username,
+        u.email,
+        (
+          SELECT MAX(m.created_at)
+          FROM messages m
+          WHERE (m.sender_id = u.id AND m.receiver_id = ?)
+             OR (m.sender_id = ? AND m.receiver_id = u.id)
+        ) AS last_message_time
+       FROM contacts c
+       JOIN users u ON c.contact_id = u.id
+       WHERE c.user_id = ?`,
+      [currentUserId, currentUserId, currentUserId]
+    );
+    res.json(rows || []);
+  } catch (err) {
+    console.error('[API Error] Contacts fetch failed:', err.message);
+    res.status(500).json({ error: 'Database error fetching contacts' });
+  }
+});
+
+// 1d. Add Contact API
+app.post('/api/contacts', authenticateToken, async (req, res) => {
+  const currentUserId = Number(req.user.id);
+  const contactId = Number(req.body && req.body.contact_id);
+
+  if (!Number.isSafeInteger(contactId) || contactId < 1) {
+    return res.status(400).json({ error: 'Invalid contact ID.' });
+  }
+  if (contactId === currentUserId) {
+    return res.status(400).json({ error: 'You cannot add yourself as a contact.' });
+  }
+
+  try {
+    const targetUser = await get('SELECT id, username, email FROM users WHERE id = ?', [contactId]);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const existing = await get(
+      'SELECT id FROM contacts WHERE user_id = ? AND contact_id = ?',
+      [currentUserId, contactId]
+    );
+    if (existing) {
+      return res.status(409).json({ error: 'Contact already added.' });
+    }
+
+    await run('INSERT INTO contacts (user_id, contact_id) VALUES (?, ?)', [currentUserId, contactId]);
+    const lastMsg = await get(
+      `SELECT MAX(created_at) AS last_message_time
+       FROM messages
+       WHERE (sender_id = ? AND receiver_id = ?)
+          OR (sender_id = ? AND receiver_id = ?)`,
+      [currentUserId, contactId, contactId, currentUserId]
+    );
+
+    res.status(201).json({
+      message: 'Contact added',
+      contact: {
+        id: targetUser.id,
+        username: targetUser.username,
+        email: targetUser.email,
+        last_message_time: lastMsg ? lastMsg.last_message_time : null,
+      },
+    });
+  } catch (err) {
+    console.error('[API Error] Add contact failed:', err.message);
+    res.status(500).json({ error: 'Database error adding contact' });
+  }
+});
+
+// 1e. Remove Contact API
+app.delete('/api/contacts/:userId/:contactId', authenticateToken, async (req, res) => {
+  const userId = Number(req.params.userId);
+  const contactId = Number(req.params.contactId);
+  const currentUserId = Number(req.user.id);
+
+  if (userId !== currentUserId) {
+    return res.status(403).json({ error: 'You can only remove your own contacts.' });
+  }
+  if (!Number.isSafeInteger(contactId) || contactId < 1) {
+    return res.status(400).json({ error: 'Invalid contact ID.' });
+  }
+
+  try {
+    await run('DELETE FROM contacts WHERE user_id = ? AND contact_id = ?', [currentUserId, contactId]);
+    res.json({ message: 'Contact removed' });
+  } catch (err) {
+    console.error('[API Error] Remove contact failed:', err.message);
+    res.status(500).json({ error: 'Database error removing contact' });
   }
 });
 
@@ -325,7 +462,7 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
     }
 
     const query = `
-      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.is_edited, gm.is_deleted, gm.created_at, u.username as sender_name
+      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.status, gm.is_edited, gm.is_deleted, gm.created_at, u.username as sender_name
       FROM group_messages gm
       JOIN users u ON gm.sender_id = u.id
       WHERE gm.group_id = ?
@@ -335,6 +472,138 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
     res.json(messages || []);
   } catch (err) {
     res.status(500).json({ error: 'Group messages load failed' });
+  }
+});
+
+// 5b. Group members list fetch karna
+app.get('/api/groups/:groupId/members', authenticateToken, async (req, res) => {
+  const groupId = Number(req.params.groupId);
+  const currentUserId = Number(req.user.id);
+  if (!Number.isSafeInteger(groupId) || groupId < 1) {
+    return res.status(400).json({ error: 'Invalid group ID.' });
+  }
+
+  try {
+    const membership = await get(
+      'SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?',
+      [groupId, currentUserId]
+    );
+    if (!membership) {
+      return res.status(403).json({ error: 'You are not a member of this group.' });
+    }
+
+    const group = await get('SELECT id, name, created_by FROM groups WHERE id = ?', [groupId]);
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found.' });
+    }
+
+    const members = await all(
+      `SELECT u.id, u.username, u.email
+       FROM group_members gm
+       JOIN users u ON gm.user_id = u.id
+       WHERE gm.group_id = ?
+       ORDER BY (u.id = ?) DESC, u.username ASC`,
+      [groupId, group.created_by]
+    );
+    res.json({ group, members });
+  } catch (err) {
+    console.error('[Group Error] Members load failed:', err.message);
+    res.status(500).json({ error: 'Failed to load group members' });
+  }
+});
+
+// 5c. Admin: Add member to existing group
+app.post('/api/groups/:groupId/members', authenticateToken, async (req, res) => {
+  const groupId = Number(req.params.groupId);
+  const targetUserId = Number(req.body && req.body.user_id);
+  const currentUserId = Number(req.user.id);
+
+  if (!Number.isSafeInteger(groupId) || groupId < 1 || !Number.isSafeInteger(targetUserId) || targetUserId < 1) {
+    return res.status(400).json({ error: 'Invalid group or user ID.' });
+  }
+
+  try {
+    const group = await get('SELECT id, name, created_by, created_at FROM groups WHERE id = ?', [groupId]);
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found.' });
+    }
+    if (Number(group.created_by) !== currentUserId) {
+      return res.status(403).json({ error: 'Only the group admin can add members.' });
+    }
+
+    const targetUser = await get('SELECT id, username, email FROM users WHERE id = ?', [targetUserId]);
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    await run('INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)', [groupId, targetUserId]);
+
+    const lastMsg = await get(
+      'SELECT MAX(created_at) AS last_message_time FROM group_messages WHERE group_id = ?',
+      [groupId]
+    );
+    emitToUser(targetUserId, 'group_added', {
+      group: {
+        id: group.id,
+        name: group.name,
+        created_by: group.created_by,
+        created_at: group.created_at,
+        last_message_time: lastMsg ? lastMsg.last_message_time : null,
+      },
+    });
+
+    res.status(201).json({ message: 'Member added', member: targetUser });
+  } catch (err) {
+    console.error('[Group Error] Add member failed:', err.message);
+    res.status(500).json({ error: 'Failed to add member' });
+  }
+});
+
+// 6. Leave Group / Admin Remove Member API
+app.delete('/api/groups/:groupId/members/:userId', authenticateToken, async (req, res) => {
+  const groupId = Number(req.params.groupId);
+  const targetUserId = Number(req.params.userId);
+  const currentUserId = Number(req.user.id);
+
+  if (!Number.isSafeInteger(groupId) || groupId < 1 || !Number.isSafeInteger(targetUserId) || targetUserId < 1) {
+    return res.status(400).json({ error: 'Invalid group or user ID.' });
+  }
+
+  try {
+    const group = await get('SELECT id, created_by FROM groups WHERE id = ?', [groupId]);
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found.' });
+    }
+
+    const isSelfLeave = targetUserId === currentUserId;
+    const isAdminRemove = Number(group.created_by) === currentUserId && targetUserId !== currentUserId;
+    if (!isSelfLeave && !isAdminRemove) {
+      return res.status(403).json({ error: 'Only the group admin can remove other members.' });
+    }
+
+    const result = await run(
+      'DELETE FROM group_members WHERE group_id = ? AND user_id = ?',
+      [groupId, targetUserId]
+    );
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'User is not a member of this group.' });
+    }
+
+    if (isAdminRemove) {
+      const targetSockets = onlineUsers.get(targetUserId);
+      if (targetSockets) {
+        for (const sid of targetSockets) {
+          const s = io.sockets.sockets.get(sid);
+          if (s) s.leave(`group_${groupId}`);
+        }
+      }
+      emitToUser(targetUserId, 'group_removed', { groupId });
+    }
+
+    res.json({ message: isSelfLeave ? 'Left group successfully' : 'Member removed', groupId, userId: targetUserId });
+  } catch (err) {
+    console.error('[Group Error] Remove/leave group failed:', err.message);
+    res.status(500).json({ error: 'Failed to update group membership' });
   }
 });
 
@@ -382,6 +651,26 @@ async function markPendingMessagesDelivered(userId) {
     pendingSenders.forEach(({ sender_id }) => {
       emitToUser(sender_id, 'messages_delivered', { receiver_id: userId });
     });
+
+    const pendingGroupRows = await all(
+      `SELECT DISTINCT gm.group_id
+       FROM group_messages gm
+       JOIN group_members mem ON gm.group_id = mem.group_id
+       WHERE mem.user_id = ? AND gm.sender_id != ? AND gm.status = 'sent'`,
+      [userId, userId]
+    );
+    if (pendingGroupRows.length > 0) {
+      await run(
+        `UPDATE group_messages
+         SET status = 'delivered'
+         WHERE sender_id != ? AND status = 'sent'
+           AND group_id IN (SELECT group_id FROM group_members WHERE user_id = ?)`,
+        [userId, userId]
+      );
+      pendingGroupRows.forEach(({ group_id }) => {
+        io.to(`group_${group_id}`).emit('group_messages_delivered', { group_id });
+      });
+    }
   } catch (err) {
     console.error('[Socket Error] Failed to mark pending messages delivered:', err.message);
   }
@@ -447,9 +736,14 @@ io.on('connection', (socket) => {
         'INSERT INTO messages (sender_id, receiver_id, message, status) VALUES (?, ?, ?, ?)',
         [senderId, receiverId, message, initialStatus]
       );
+
+      // Ensure sender is in receiver's contacts so incoming messages are never lost
+      await run('INSERT OR IGNORE INTO contacts (user_id, contact_id) VALUES (?, ?)', [receiverId, senderId]);
+
       const savedMessage = {
         id: result.lastID,
         sender_id: senderId,
+        sender_name: socket.data.user.username,
         receiver_id: receiverId,
         message,
         status: initialStatus,
@@ -619,6 +913,13 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('leave_group', async (groupIdValue) => {
+    if (!(await verifySocketSession(socket))) return;
+    const groupId = Number(groupIdValue);
+    if (!Number.isSafeInteger(groupId) || groupId < 1) return;
+    await socket.leave(`group_${groupId}`);
+  });
+
   socket.on('send_group_message', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -639,9 +940,19 @@ io.on('connection', (socket) => {
       }
 
       await socket.join(`group_${groupId}`);
+      const members = await all(
+        'SELECT user_id FROM group_members WHERE group_id = ? AND user_id != ?',
+        [groupId, senderId]
+      );
+      const hasOnlineMember = members.some((m) => {
+        const s = onlineUsers.get(Number(m.user_id));
+        return Boolean(s && s.size > 0);
+      });
+      const initialStatus = hasOnlineMember ? 'delivered' : 'sent';
+
       const result = await run(
-        'INSERT INTO group_messages (group_id, sender_id, message) VALUES (?, ?, ?)',
-        [groupId, senderId, message]
+        'INSERT INTO group_messages (group_id, sender_id, message, status) VALUES (?, ?, ?, ?)',
+        [groupId, senderId, message, initialStatus]
       );
       const savedGroupMessage = {
         id: result.lastID,
@@ -649,6 +960,7 @@ io.on('connection', (socket) => {
         sender_id: senderId,
         sender_name: socket.data.user.username,
         message,
+        status: initialStatus,
         is_edited: 0,
         is_deleted: 0,
         created_at: new Date().toISOString(),
@@ -657,6 +969,35 @@ io.on('connection', (socket) => {
     } catch (err) {
       console.error('[Group Socket Error] Message save failed:', err.message);
       socket.emit('message_error', { error: 'Group message could not be sent.' });
+    }
+  });
+
+  socket.on('mark_group_messages_read', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const groupId = Number(data.group_id);
+    const readerId = Number(socket.data.user.id);
+    if (!Number.isSafeInteger(groupId) || groupId < 1) return;
+
+    try {
+      const membership = await get(
+        'SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?',
+        [groupId, readerId]
+      );
+      if (!membership) return;
+
+      const result = await run(
+        "UPDATE group_messages SET status = 'read' WHERE group_id = ? AND sender_id != ? AND status != 'read'",
+        [groupId, readerId]
+      );
+      if (result.changes > 0) {
+        io.to(`group_${groupId}`).emit('group_messages_read', {
+          group_id: groupId,
+          reader_id: readerId,
+        });
+      }
+    } catch (err) {
+      console.error('[Group Socket Error] mark_group_messages_read failed:', err.message);
     }
   });
 

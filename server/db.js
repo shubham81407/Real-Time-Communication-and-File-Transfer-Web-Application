@@ -127,6 +127,17 @@ db.serialize(() => {
     FOREIGN KEY(sender_id) REFERENCES users(id)
   )`);
 
+  // 6. Contacts table (Stage 2: Telegram-style contact management)
+  db.run(`CREATE TABLE IF NOT EXISTS contacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    contact_id INTEGER NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, contact_id),
+    FOREIGN KEY(user_id) REFERENCES users(id),
+    FOREIGN KEY(contact_id) REFERENCES users(id)
+  )`);
+
   // File transfer support ke liye optional columns ensure karna
   ensureColumn('messages', 'file_url', 'TEXT DEFAULT NULL');
   ensureColumn('messages', 'file_name', 'TEXT DEFAULT NULL');
@@ -137,6 +148,7 @@ db.serialize(() => {
   ensureColumn('messages', 'status', "TEXT NOT NULL DEFAULT 'sent'");
   ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0');
   ensureColumn('messages', 'is_deleted', 'INTEGER DEFAULT 0');
+  ensureColumn('group_messages', 'status', "TEXT NOT NULL DEFAULT 'sent'");
   ensureColumn('group_messages', 'is_edited', 'INTEGER DEFAULT 0');
   ensureColumn('group_messages', 'is_deleted', 'INTEGER DEFAULT 0');
 

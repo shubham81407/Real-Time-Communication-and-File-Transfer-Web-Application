@@ -140,24 +140,36 @@
       <aside class="sidebar">
         <!-- Profile header: logged-in user ka avatar, naam aur logout button -->
         <header class="sidebar-header">
-          <div class="profile">
-            <!-- JS login ke baad is avatar me naam ka pehla letter daalega -->
-            <div class="avatar avatar-me" id="my-avatar">S</div>
-            <div class="profile-info">
-              <!-- JS yahan logged-in user ka username daalega -->
-              <h2 id="my-name">User</h2>
-              <span class="profile-status">● Online</span>
+          <div class="sidebar-header-top">
+            <div class="profile">
+              <!-- JS login ke baad is avatar me naam ka pehla letter daalega -->
+              <div class="avatar avatar-me" id="my-avatar">S</div>
+              <div class="profile-info">
+                <!-- JS yahan logged-in user ka username daalega -->
+                <h2 id="my-name">User</h2>
+                <span class="profile-status">● Online</span>
+              </div>
             </div>
+            <button
+              type="button"
+              id="logout-btn"
+              class="icon-btn"
+              title="Logout"
+            >
+              ⎋
+            </button>
           </div>
-          <button
-            type="button"
-            id="logout-btn"
-            class="icon-btn"
-            title="Logout"
-          >
-            ⎋
-          </button>
-          <button id="create-group-btn" class="secondary-btn">+ New Group</button>
+          <div class="sidebar-header-actions">
+            <button
+              type="button"
+              id="add-contact-btn"
+              class="secondary-btn"
+              title="Add Contact"
+            >
+              + Add Contact
+            </button>
+            <button id="create-group-btn" class="secondary-btn">+ New Group</button>
+          </div>
         </header>
 
         <!-- Search bar: conversations filter karne ke liye -->
@@ -274,15 +286,41 @@
             </span>
           </div>
 
-          <button
-            type="button"
-            id="clear-chat-btn"
-            class="icon-btn clear-chat-btn hidden"
-            title="Clear Chat"
-            aria-label="Clear Chat"
-          >
-            🗑️
-          </button>
+          <div class="chat-header-actions">
+            <button
+              type="button"
+              id="remove-contact-btn"
+              class="secondary-btn danger-outline-btn hidden"
+              title="Remove Contact"
+            >
+              Remove Contact
+            </button>
+            <button
+              type="button"
+              id="manage-group-btn"
+              class="secondary-btn hidden"
+              title="Group Members"
+            >
+              Members
+            </button>
+            <button
+              type="button"
+              id="leave-group-btn"
+              class="secondary-btn danger-outline-btn hidden"
+              title="Leave Group"
+            >
+              Leave Group
+            </button>
+            <button
+              type="button"
+              id="clear-chat-btn"
+              class="icon-btn clear-chat-btn hidden"
+              title="Clear Chat"
+              aria-label="Clear Chat"
+            >
+              🗑️
+            </button>
+          </div>
         </header>
 
         <!-- Message feed: saare messages yahan scroll honge -->
@@ -353,6 +391,56 @@
           <button type="submit" id="submit-group-btn" class="btn-primary">Create Group</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="add-contact-dialog" class="group-dialog">
+      <div class="group-form">
+        <header class="group-form-header">
+          <h2>Add Contact</h2>
+          <p>Search by username or email to add someone to your sidebar.</p>
+        </header>
+
+        <div class="group-name-field">
+          <label for="contact-search-input">Username or Email</label>
+          <input
+            id="contact-search-input"
+            type="text"
+            placeholder="Type username or email..."
+            autocomplete="off"
+          />
+        </div>
+
+        <div id="contact-search-results" class="contact-search-results">
+          <p id="contact-search-status" class="group-members-empty">Start typing to search users.</p>
+        </div>
+
+        <div class="group-form-actions">
+          <button type="button" id="close-contact-dialog-btn" class="secondary-btn">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="manage-group-dialog" class="group-dialog">
+      <div class="group-form">
+        <header class="group-form-header">
+          <h2 id="manage-group-title">Group Members</h2>
+          <p id="manage-group-subtitle">View or manage members in this group.</p>
+        </header>
+
+        <fieldset class="group-member-fieldset">
+          <legend>Current Members</legend>
+          <div id="manage-group-members-list" class="contact-search-results"></div>
+        </fieldset>
+
+        <fieldset id="admin-add-member-section" class="group-member-fieldset hidden">
+          <legend>Add Members</legend>
+          <div id="group-add-user-list" class="contact-search-results"></div>
+        </fieldset>
+
+        <div class="group-form-actions">
+          <button type="button" id="close-manage-group-btn" class="secondary-btn">Close</button>
+        </div>
+      </div>
     </dialog>
 
     <!-- JS file sabse neeche, taaki pehle saara HTML ban jaye, phir JS usse access kare. -->

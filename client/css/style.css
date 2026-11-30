@@ -269,12 +269,17 @@ body {
 
 .sidebar-header {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;  /* profile left me, logout button right me */
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
   padding: 12px 16px;
   background: var(--bg-app);
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-header-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
 }
 
 .profile {
@@ -316,6 +321,18 @@ body {
   outline-offset: 1px;
 }
 
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.sidebar-header-actions .secondary-btn {
+  flex: 1;
+  text-align: center;
+  white-space: nowrap;
+  padding: 7px 10px;
+}
 .secondary-btn {
   padding: 8px 12px;
   border: 1px solid #c9d4d2;
@@ -328,6 +345,72 @@ body {
   cursor: pointer;
 }
 .secondary-btn:hover { border-color: var(--primary); color: var(--primary-dark); }
+.danger-outline-btn {
+  font-size: 12px;
+  padding: 6px 10px;
+}
+.danger-outline-btn:hover {
+  border-color: var(--error);
+  color: var(--error);
+  background: rgba(217, 48, 37, 0.06);
+}
+
+.contact-search-results {
+  display: grid;
+  gap: 6px;
+  max-height: min(38dvh, 260px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+}
+.contact-result-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-app);
+}
+.contact-result-info {
+  min-width: 0;
+  flex: 1;
+}
+.contact-result-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.contact-result-email {
+  font-size: 12px;
+  color: var(--text-light);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.contact-add-btn {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.contact-add-btn:hover:not(:disabled) {
+  background: var(--primary-dark);
+}
+.contact-add-btn:disabled {
+  background: #c9d4d2;
+  color: var(--text-main);
+  cursor: default;
+}
 
 .group-dialog {
   width: min(440px, calc(100vw - 32px));
@@ -486,6 +569,12 @@ body {
 }
 .chat-header-info h2 {
   font-size: 16px;
+}
+.chat-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .clear-chat-btn {
   font-size: 18px;

@@ -38,6 +38,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatStatus = document.getElementById("chat-status");
   const backBtn = document.getElementById("back-btn");
   const clearChatBtn = document.getElementById("clear-chat-btn");
+  const removeContactBtn = document.getElementById("remove-contact-btn");
+  const leaveGroupBtn = document.getElementById("leave-group-btn");
+  const manageGroupBtn = document.getElementById("manage-group-btn");
+  const manageGroupDialog = document.getElementById("manage-group-dialog");
+  const manageGroupTitle = document.getElementById("manage-group-title");
+  const manageGroupSubtitle = document.getElementById("manage-group-subtitle");
+  const manageGroupMembersList = document.getElementById("manage-group-members-list");
+  const adminAddMemberSection = document.getElementById("admin-add-member-section");
+  const groupAddUserList = document.getElementById("group-add-user-list");
+  const closeManageGroupBtn = document.getElementById("close-manage-group-btn");
+  const addContactBtn = document.getElementById("add-contact-btn");
+  const addContactDialog = document.getElementById("add-contact-dialog");
+  const contactSearchInput = document.getElementById("contact-search-input");
+  const contactSearchResults = document.getElementById("contact-search-results");
+  const closeContactDialogBtn = document.getElementById("close-contact-dialog-btn");
 
   const messageFeed = document.getElementById("message-feed");
   const messageForm = document.getElementById("message-form");
@@ -339,7 +354,7 @@ document.addEventListener("DOMContentLoaded", () => {
     timeEl.textContent = formatTime(msg.created_at);
     meta.appendChild(timeEl);
 
-    if (chatType === "private" && type === "sent" && !msg.is_deleted) {
+    if (type === "sent" && !msg.is_deleted) {
       meta.appendChild(createStatusTickElement(msg.status));
     }
 
@@ -504,11 +519,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Chat header ko active chat type ke hisaab se update karo.
   function updateChatHeader() {
-    if (clearChatBtn) {
-      clearChatBtn.classList.toggle("hidden", !(activeChatType === "private" && activeChat));
-    }
+    const isPrivate = activeChatType === "private" && Boolean(activeChat);
+    const isGroup = activeChatType === "group" && Boolean(activeGroup);
 
-    if (activeChatType === "group" && activeGroup) {
+    if (clearChatBtn) clearChatBtn.classList.toggle("hidden", !isPrivate);
+    if (removeContactBtn) removeContactBtn.classList.toggle("hidden", !isPrivate);
+    if (manageGroupBtn) manageGroupBtn.classList.toggle("hidden", !isGroup);
+    if (leaveGroupBtn) leaveGroupBtn.classList.toggle("hidden", !isGroup);
+
+    if (isGroup) {
       chatName.textContent = "👥 " + activeGroup.name;
       chatAvatar.textContent = "👥";
       chatAvatar.className = "avatar avatar-purple";
@@ -694,7 +713,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (visibleUsers.length === 0) {
       const empty = document.createElement("li");
       empty.className = "conversation-empty";
-      empty.textContent = allUsers.length === 0 ? "No other users registered yet." : "No users found.";
+      empty.textContent = allUsers.length === 0 ? "No contacts yet. Click + Add Contact to start chatting." : "No contacts found.";
       conversationList.appendChild(empty);
       return;
     }
@@ -706,18 +725,18 @@ document.addEventListener("DOMContentLoaded", () => {
   // 5. USERS AUR CHAT HISTORY LOAD KARNA (GET requests)
   // ----------------------------------------------------------
 
-  // GET /api/users: saare registered users laao aur apne aap ko list se hata do.
+  // GET /api/contacts/:userId: sidebar me sirf added contacts laao.
   async function loadUsers() {
+    if (!currentUser) return;
     try {
-      const response = await fetch("/api/users");
-      if (!response.ok) throw new Error("Users load failed");
+      const response = await fetch(`/api/contacts/${currentUser.id}`, { credentials: "same-origin" });
+      if (!response.ok) throw new Error("Contacts load failed");
       const data = await response.json();
 
-      // Server array bheje ya { users: [...] }, dono chalega.
       const users = Array.isArray(data) ? data : data.users || [];
 
       allUsers = users
-        .filter((user) => Number(user.id) !== Number(currentUser.id)) // khud ko hatao
+        .filter((user) => Number(user.id) !== Number(currentUser.id))
         .map((user) => ({
           id: user.id,
           username: user.username || user.name || user.email || "User " + user.id,
@@ -729,7 +748,7 @@ document.addEventListener("DOMContentLoaded", () => {
       conversationList.textContent = "";
       const failed = document.createElement("li");
       failed.className = "conversation-empty error";
-      failed.textContent = "Could not load users.";
+      failed.textContent = "Could not load contacts.";
       conversationList.appendChild(failed);
     }
   }
@@ -890,6 +909,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // "receive_private_message": kisi ne mujhe message bheja.
   socket.on("receive_private_message", (msg) => {
     const fromId = msg.sender_id;
+    if (!allUsers.some((u) => Number(u.id) === Number(fromId))) {
+      allUsers.push({
+        id: fromId,
+        username: msg.sender_name || "User " + fromId,
+        last_message_time: msg.created_at,
+      });
+    }
+
     const isOpenChat = activeChatType === "private" && activeChat && Number(activeChat.id) === Number(fromId);
 
     if (isOpenChat) {
@@ -1035,7 +1062,56 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(msg.group_id)) {
       const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
       addGroupMessageBubble(msg, type);
+      if (type === "received" && socket.connected) {
+        socket.emit("mark_group_messages_read", { group_id: msg.group_id });
+      }
     }
+  });
+
+  socket.on("group_messages_delivered", (data) => {
+    if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(data.group_id)) {
+      return;
+    }
+    messageFeed.querySelectorAll(".message.sent .message-status.sent").forEach((tick) => {
+      tick.className = "message-status delivered";
+      tick.textContent = "✓✓";
+      tick.title = "Delivered";
+    });
+  });
+
+  socket.on("group_messages_read", (data) => {
+    if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(data.group_id)) {
+      return;
+    }
+    messageFeed.querySelectorAll(".message.sent .message-status").forEach((tick) => {
+      tick.className = "message-status read";
+      tick.textContent = "✓✓";
+      tick.title = "Read";
+    });
+  });
+
+  socket.on("group_added", (data) => {
+    if (!data || !data.group) return;
+    if (!userGroups.some((g) => Number(g.id) === Number(data.group.id))) {
+      userGroups.push(data.group);
+      renderUserList();
+      showNotice(`You were added to "${data.group.name}".`, "info");
+    }
+  });
+
+  socket.on("group_removed", (data) => {
+    if (!data || !data.groupId) return;
+    userGroups = userGroups.filter((g) => Number(g.id) !== Number(data.groupId));
+    if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(data.groupId)) {
+      activeGroup = null;
+      activeChatType = null;
+      updateChatHeader();
+      setInputEnabled(false);
+      showFeedPlaceholder("Select a user to start chatting");
+      chatView.classList.remove("chat-open");
+    }
+    renderUserList();
+    showNotice("You were removed from the group.", "info");
   });
 
   // ----------------------------------------------------------
@@ -1173,6 +1249,353 @@ document.addEventListener("DOMContentLoaded", () => {
     closeAllMessageMenus();
   });
 
+  // Remove contact from sidebar & close active chat
+  if (removeContactBtn) {
+    removeContactBtn.addEventListener("click", async () => {
+      if (!currentUser || activeChatType !== "private" || !activeChat) return;
+      const confirmed = window.confirm(`Remove ${activeChat.username} from your contacts?`);
+      if (!confirmed) return;
+
+      const targetUserId = activeChat.id;
+      try {
+        removeContactBtn.disabled = true;
+        const response = await fetch(`/api/contacts/${currentUser.id}/${targetUserId}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Could not remove contact.");
+
+        allUsers = allUsers.filter((u) => Number(u.id) !== Number(targetUserId));
+        delete lastMessages[targetUserId];
+        delete unreadCounts[targetUserId];
+
+        activeChat = null;
+        activeChatType = null;
+        updateChatHeader();
+        setInputEnabled(false);
+        showFeedPlaceholder("Select a user to start chatting");
+        chatView.classList.remove("chat-open");
+        renderUserList();
+        showNotice("Contact removed.", "success");
+      } catch (err) {
+        showNotice(err.message || "Could not remove contact.", "error");
+      } finally {
+        removeContactBtn.disabled = false;
+      }
+    });
+  }
+
+  // Manage Group Members modal (view members; admin can add/remove)
+  async function loadManageGroupModal() {
+    if (!currentUser || activeChatType !== "group" || !activeGroup) return;
+    const groupId = activeGroup.id;
+
+    manageGroupMembersList.textContent = "";
+    groupAddUserList.textContent = "";
+    const loadingMsg = document.createElement("p");
+    loadingMsg.className = "group-members-empty";
+    loadingMsg.textContent = "Loading members...";
+    manageGroupMembersList.appendChild(loadingMsg);
+
+    try {
+      const [membersRes, usersRes] = await Promise.all([
+        fetch(`/api/groups/${groupId}/members`, { credentials: "same-origin" }),
+        fetch("/api/users", { credentials: "same-origin" }),
+      ]);
+      if (!membersRes.ok) throw new Error("Failed to load group members.");
+      const membersData = await membersRes.json();
+      const allRegisteredUsers = usersRes.ok ? await usersRes.json() : [];
+
+      const group = membersData.group || activeGroup;
+      const members = Array.isArray(membersData.members) ? membersData.members : [];
+      const isAdmin = Number(group.created_by) === Number(currentUser.id);
+
+      manageGroupTitle.textContent = group.name || "Group Members";
+      manageGroupSubtitle.textContent = isAdmin
+        ? "You are the admin. You can add or remove members."
+        : "Members in this group.";
+
+      manageGroupMembersList.textContent = "";
+      members.forEach((member) => {
+        const item = document.createElement("div");
+        item.className = "contact-result-item";
+
+        const info = document.createElement("div");
+        info.className = "contact-result-info";
+        const nameEl = document.createElement("div");
+        nameEl.className = "contact-result-name";
+        const isGroupAdmin = Number(member.id) === Number(group.created_by);
+        nameEl.textContent = isGroupAdmin ? `${member.username} (Admin)` : member.username;
+        const emailEl = document.createElement("div");
+        emailEl.className = "contact-result-email";
+        emailEl.textContent = member.email || "";
+        info.appendChild(nameEl);
+        info.appendChild(emailEl);
+        item.appendChild(info);
+
+        if (isAdmin && Number(member.id) !== Number(currentUser.id)) {
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "secondary-btn danger-outline-btn";
+          removeBtn.textContent = "Remove";
+          removeBtn.addEventListener("click", async () => {
+            if (!window.confirm(`Remove ${member.username} from "${group.name}"?`)) return;
+            removeBtn.disabled = true;
+            try {
+              const res = await fetch(`/api/groups/${groupId}/members/${member.id}`, {
+                method: "DELETE",
+                credentials: "same-origin",
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(data.error || "Could not remove member.");
+              showNotice(`${member.username} removed from group.`, "success");
+              await loadManageGroupModal();
+            } catch (err) {
+              removeBtn.disabled = false;
+              showNotice(err.message || "Could not remove member.", "error");
+            }
+          });
+          item.appendChild(removeBtn);
+        }
+
+        manageGroupMembersList.appendChild(item);
+      });
+
+      adminAddMemberSection.classList.toggle("hidden", !isAdmin);
+      if (isAdmin) {
+        const memberIds = new Set(members.map((m) => Number(m.id)));
+        const nonMembers = (Array.isArray(allRegisteredUsers) ? allRegisteredUsers : []).filter(
+          (u) => !memberIds.has(Number(u.id))
+        );
+
+        groupAddUserList.textContent = "";
+        if (nonMembers.length === 0) {
+          const empty = document.createElement("p");
+          empty.className = "group-members-empty";
+          empty.textContent = "All registered users are already in this group.";
+          groupAddUserList.appendChild(empty);
+        } else {
+          nonMembers.forEach((user) => {
+            const item = document.createElement("div");
+            item.className = "contact-result-item";
+
+            const info = document.createElement("div");
+            info.className = "contact-result-info";
+            const nameEl = document.createElement("div");
+            nameEl.className = "contact-result-name";
+            nameEl.textContent = user.username;
+            const emailEl = document.createElement("div");
+            emailEl.className = "contact-result-email";
+            emailEl.textContent = user.email || "";
+            info.appendChild(nameEl);
+            info.appendChild(emailEl);
+
+            const addBtn = document.createElement("button");
+            addBtn.type = "button";
+            addBtn.className = "contact-add-btn";
+            addBtn.textContent = "Add";
+            addBtn.addEventListener("click", async () => {
+              addBtn.disabled = true;
+              addBtn.textContent = "Adding...";
+              try {
+                const res = await apiPost(`/api/groups/${groupId}/members`, { user_id: user.id });
+                if (!res.ok) throw new Error(res.data.error || "Could not add member.");
+                showNotice(`${user.username} added to group.`, "success");
+                await loadManageGroupModal();
+              } catch (err) {
+                addBtn.disabled = false;
+                addBtn.textContent = "Add";
+                showNotice(err.message || "Could not add member.", "error");
+              }
+            });
+
+            item.appendChild(info);
+            item.appendChild(addBtn);
+            groupAddUserList.appendChild(item);
+          });
+        }
+      }
+    } catch (err) {
+      manageGroupMembersList.textContent = "";
+      const errMsg = document.createElement("p");
+      errMsg.className = "group-members-empty";
+      errMsg.textContent = err.message || "Could not load group members.";
+      manageGroupMembersList.appendChild(errMsg);
+    }
+  }
+
+  if (manageGroupBtn && manageGroupDialog) {
+    manageGroupBtn.addEventListener("click", async () => {
+      if (!currentUser || activeChatType !== "group" || !activeGroup) return;
+      manageGroupDialog.showModal();
+      await loadManageGroupModal();
+    });
+  }
+
+  if (closeManageGroupBtn && manageGroupDialog) {
+    closeManageGroupBtn.addEventListener("click", () => {
+      manageGroupDialog.close();
+    });
+  }
+
+  // Leave active group
+  if (leaveGroupBtn) {
+    leaveGroupBtn.addEventListener("click", async () => {
+      if (!currentUser || activeChatType !== "group" || !activeGroup) return;
+      const confirmed = window.confirm(`Leave group "${activeGroup.name}"?`);
+      if (!confirmed) return;
+
+      const targetGroupId = activeGroup.id;
+      try {
+        leaveGroupBtn.disabled = true;
+        const response = await fetch(`/api/groups/${targetGroupId}/members/${currentUser.id}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Could not leave group.");
+
+        if (socket.connected) {
+          socket.emit("leave_group", targetGroupId);
+        }
+
+        userGroups = userGroups.filter((g) => Number(g.id) !== Number(targetGroupId));
+        activeGroup = null;
+        activeChatType = null;
+        updateChatHeader();
+        setInputEnabled(false);
+        showFeedPlaceholder("Select a user to start chatting");
+        chatView.classList.remove("chat-open");
+        renderUserList();
+        showNotice("You left the group.", "success");
+      } catch (err) {
+        showNotice(err.message || "Could not leave group.", "error");
+      } finally {
+        leaveGroupBtn.disabled = false;
+      }
+    });
+  }
+
+  // ==========================================
+  // ADD CONTACT MODAL LOGIC
+  // ==========================================
+  let contactSearchTimer = null;
+
+  function renderContactSearchMessage(text) {
+    contactSearchResults.textContent = "";
+    const msg = document.createElement("p");
+    msg.className = "group-members-empty";
+    msg.textContent = text;
+    contactSearchResults.appendChild(msg);
+  }
+
+  async function searchContacts(query) {
+    if (!currentUser) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      renderContactSearchMessage("Start typing to search users.");
+      return;
+    }
+
+    renderContactSearchMessage("Searching...");
+    try {
+      const response = await fetch(
+        `/api/users/search?q=${encodeURIComponent(trimmed)}&currentUserId=${encodeURIComponent(currentUser.id)}`,
+        { credentials: "same-origin" }
+      );
+      if (!response.ok) throw new Error("Search failed.");
+      const users = await response.json();
+
+      if (!Array.isArray(users) || users.length === 0) {
+        renderContactSearchMessage("No matching users found.");
+        return;
+      }
+
+      contactSearchResults.textContent = "";
+      users.forEach((user) => {
+        const item = document.createElement("div");
+        item.className = "contact-result-item";
+
+        const info = document.createElement("div");
+        info.className = "contact-result-info";
+        const nameEl = document.createElement("div");
+        nameEl.className = "contact-result-name";
+        nameEl.textContent = user.username;
+        const emailEl = document.createElement("div");
+        emailEl.className = "contact-result-email";
+        emailEl.textContent = user.email;
+        info.appendChild(nameEl);
+        info.appendChild(emailEl);
+
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "contact-add-btn";
+        const alreadyAdded = Boolean(user.is_contact) || allUsers.some((u) => Number(u.id) === Number(user.id));
+        addBtn.textContent = alreadyAdded ? "Added" : "Add";
+        addBtn.disabled = alreadyAdded;
+
+        addBtn.addEventListener("click", async () => {
+          addBtn.disabled = true;
+          addBtn.textContent = "Adding...";
+          try {
+            const res = await apiPost("/api/contacts", { contact_id: user.id });
+            if (!res.ok) throw new Error(res.data.error || "Could not add contact.");
+
+            const newContact = res.data.contact || {
+              id: user.id,
+              username: user.username,
+              email: user.email,
+              last_message_time: null,
+            };
+            if (!allUsers.some((u) => Number(u.id) === Number(newContact.id))) {
+              allUsers.push(newContact);
+              renderUserList();
+            }
+
+            addBtn.textContent = "Added";
+            showNotice(`${user.username} added to contacts.`, "success");
+          } catch (err) {
+            addBtn.disabled = false;
+            addBtn.textContent = "Add";
+            showNotice(err.message || "Could not add contact.", "error");
+          }
+        });
+
+        item.appendChild(info);
+        item.appendChild(addBtn);
+        contactSearchResults.appendChild(item);
+      });
+    } catch (err) {
+      renderContactSearchMessage(err.message || "Could not search users.");
+    }
+  }
+
+  if (addContactBtn && addContactDialog) {
+    addContactBtn.addEventListener("click", () => {
+      if (!currentUser) return;
+      contactSearchInput.value = "";
+      renderContactSearchMessage("Start typing to search users.");
+      addContactDialog.showModal();
+      contactSearchInput.focus();
+    });
+  }
+
+  if (closeContactDialogBtn && addContactDialog) {
+    closeContactDialogBtn.addEventListener("click", () => {
+      addContactDialog.close();
+    });
+  }
+
+  if (contactSearchInput) {
+    contactSearchInput.addEventListener("input", () => {
+      clearTimeout(contactSearchTimer);
+      contactSearchTimer = setTimeout(() => {
+        searchContacts(contactSearchInput.value);
+      }, 250);
+    });
+  }
+
   // Search bar: type karte hi list filter (renderUserList search text khud padh leta hai)
   searchInput.addEventListener("input", renderUserList);
 
@@ -1251,12 +1674,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
       try {
         createGroupBtn.disabled = true;
-        await loadUsers();
+        const usersRes = await fetch("/api/users", { credentials: "same-origin" });
+        if (!usersRes.ok) throw new Error("Users could not be loaded.");
+        const rawUsers = await usersRes.json();
+        const availableUsers = (Array.isArray(rawUsers) ? rawUsers : [])
+          .filter((user) => Number(user.id) !== Number(currentUser.id));
+
         groupMemberList.textContent = "";
         groupError.textContent = "";
-        groupMembersEmpty.classList.toggle("hidden", allUsers.length > 0);
+        groupMembersEmpty.classList.toggle("hidden", availableUsers.length > 0);
 
-        allUsers.forEach((user) => {
+        availableUsers.forEach((user) => {
           const label = document.createElement("label");
           label.className = "group-member-option";
           const checkbox = document.createElement("input");
@@ -1365,6 +1793,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
         addGroupMessageBubble(msg, type);
       });
+      if (socket.connected) {
+        socket.emit("mark_group_messages_read", { group_id: group.id });
+      }
       scrollToBottom();
     } catch (err) {
       if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(group.id)) {
