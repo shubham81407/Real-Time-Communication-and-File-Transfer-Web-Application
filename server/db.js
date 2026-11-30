@@ -133,6 +133,13 @@ db.serialize(() => {
   ensureColumn('group_messages', 'file_url', 'TEXT DEFAULT NULL');
   ensureColumn('group_messages', 'file_name', 'TEXT DEFAULT NULL');
 
+  // Stage 1: Message status ticks, edit & soft-delete support
+  ensureColumn('messages', 'status', "TEXT NOT NULL DEFAULT 'sent'");
+  ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0');
+  ensureColumn('messages', 'is_deleted', 'INTEGER DEFAULT 0');
+  ensureColumn('group_messages', 'is_edited', 'INTEGER DEFAULT 0');
+  ensureColumn('group_messages', 'is_deleted', 'INTEGER DEFAULT 0');
+
   ensureTokenVersionColumn();
 });
 

@@ -480,8 +480,20 @@ body {
   background: var(--bg-app);
   border-bottom: 1px solid var(--border);
 }
+.chat-header-info {
+  flex: 1;
+  min-width: 0;
+}
 .chat-header-info h2 {
   font-size: 16px;
+}
+.clear-chat-btn {
+  font-size: 18px;
+  flex-shrink: 0;
+}
+.clear-chat-btn:hover {
+  color: var(--error);
+  background: rgba(217, 48, 37, 0.08);
 }
 .chat-status {
   font-size: 13px;
@@ -536,6 +548,7 @@ body {
    max-width: 65% se bubble kabhi poori width nahi lega.
    align-self se bubble left (received) ya right (sent) jaata hai. */
 .message {
+  position: relative;
   max-width: 65%;
   padding: 8px 12px 6px;
   border-radius: 10px;
@@ -551,17 +564,135 @@ body {
   align-self: flex-end;        /* right side */
   background: var(--bubble-sent);
   border-top-right-radius: 0;
+  padding-right: 28px;
 }
 .message-text {
   font-size: 15px;
   line-height: 1.4;
 }
+.message-text.message-deleted {
+  font-style: italic;
+  color: var(--text-light);
+}
+.message-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 2px;
+}
 .message-time {
-  display: block;
-  text-align: right;
   font-size: 11px;
   color: var(--text-light);
-  margin-top: 2px;
+}
+.message-edited {
+  font-size: 11px;
+  color: var(--text-light);
+  font-style: italic;
+}
+.message-status {
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 700;
+  color: #8696a0;
+  letter-spacing: -2px;
+  padding-right: 2px;
+}
+.message-status.read {
+  color: #53bdeb;
+}
+
+.message-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+.message-menu-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-light);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s;
+}
+.message.sent:hover .message-menu-btn,
+.message.sent:focus-within .message-menu-btn,
+.message-actions.open .message-menu-btn {
+  opacity: 1;
+}
+.message-menu-btn:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+.message-menu-dropdown {
+  position: absolute;
+  top: 24px;
+  right: 0;
+  z-index: 15;
+  min-width: 110px;
+  background: var(--bg-white);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+  padding: 4px;
+  display: none;
+  flex-direction: column;
+}
+.message-actions.open .message-menu-dropdown {
+  display: flex;
+}
+.message-menu-item {
+  background: none;
+  border: none;
+  text-align: left;
+  padding: 7px 10px;
+  font-size: 13px;
+  color: var(--text-main);
+  border-radius: 5px;
+  cursor: pointer;
+}
+.message-menu-item:hover {
+  background: var(--bg-app);
+}
+.message-menu-item.delete {
+  color: var(--error);
+}
+
+.message-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 200px;
+}
+.message-edit-input {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+}
+.message-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.message-edit-actions button {
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.message-edit-actions .save-edit-btn {
+  background: var(--primary);
+  color: #fff;
+  border-color: var(--primary);
 }
 
 .file-message {
@@ -694,6 +825,9 @@ body {
 
   .message {
     max-width: 85%;            /* mobile par bubble thoda chauda */
+  }
+  .message-menu-btn {
+    opacity: 0.75;
   }
   .message-feed {
     padding: 16px 4%;

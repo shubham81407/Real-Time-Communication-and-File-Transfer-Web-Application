@@ -37,6 +37,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatAvatar = document.getElementById("chat-avatar");
   const chatStatus = document.getElementById("chat-status");
   const backBtn = document.getElementById("back-btn");
+  const clearChatBtn = document.getElementById("clear-chat-btn");
 
   const messageFeed = document.getElementById("message-feed");
   const messageForm = document.getElementById("message-form");
@@ -75,18 +76,31 @@ document.addEventListener("DOMContentLoaded", () => {
   // 3. HELPER FUNCTIONS
   // ----------------------------------------------------------
 
+  function parseTimestamp(value) {
+    if (!value) return 0;
+    let text = String(value);
+    if (!text.includes("T")) text = text.replace(" ", "T");
+    if (!/[zZ]$|[+-]\d{2}:?\d{2}$/.test(text)) text += "Z";
+    const ms = new Date(text).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+
+  function updateUserLastMessageTime(userId, createdAt) {
+    const target = allUsers.find((u) => Number(u.id) === Number(userId));
+    if (target) target.last_message_time = createdAt || null;
+  }
+
+  function updateGroupLastMessageTime(groupId, createdAt) {
+    const target = userGroups.find((g) => Number(g.id) === Number(groupId));
+    if (target) target.last_message_time = createdAt || null;
+  }
+
   // Database ka time (jaise "2026-11-06 14:30:00", UTC me) ko local "2:30 PM" me badalta hai.
   // Value na mile to abhi ka time dikhata hai.
   function formatTime(value) {
     let date = new Date();
-    if (value) {
-      let text = String(value);
-      if (!text.includes("T")) text = text.replace(" ", "T");
-      // Timezone info na ho to UTC maan lo (SQLite datetime('now') UTC hota hai)
-      if (!/[zZ]$|[+-]\d{2}:?\d{2}$/.test(text)) text += "Z";
-      const parsed = new Date(text);
-      if (!isNaN(parsed.getTime())) date = parsed;
-    }
+    const ms = parseTimestamp(value);
+    if (ms > 0) date = new Date(ms);
     return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   }
 
@@ -272,13 +286,24 @@ document.addEventListener("DOMContentLoaded", () => {
     return wrap;
   }
 
-  function messagePreview(messageText) {
-    const attachment = parseAttachment(messageText);
+  function messagePreview(msgOrText) {
+    if (msgOrText && typeof msgOrText === "object") {
+      if (msgOrText.is_deleted) return "This message was deleted";
+      return messagePreview(msgOrText.message);
+    }
+    const attachment = parseAttachment(msgOrText);
     if (attachment) return `File: ${attachment.fileName}`;
-    return String(messageText || "").slice(0, 100);
+    return String(msgOrText || "").slice(0, 100);
   }
 
-  function renderMessageContent(messageText) {
+  function renderMessageContent(messageText, isDeleted = false) {
+    if (isDeleted) {
+      const deletedEl = document.createElement("p");
+      deletedEl.className = "message-text message-deleted";
+      deletedEl.textContent = "This message was deleted";
+      return deletedEl;
+    }
+
     const raw = String(messageText || "").trim();
     const attachment = parseAttachment(raw);
     if (attachment) return createAttachmentElement(attachment);
@@ -287,6 +312,161 @@ document.addEventListener("DOMContentLoaded", () => {
     textEl.classList.add("message-text");
     textEl.textContent = raw;
     return textEl;
+  }
+
+  function createStatusTickElement(status) {
+    const tick = document.createElement("span");
+    const normalized = status === "read" || status === "delivered" ? status : "sent";
+    tick.className = `message-status ${normalized}`;
+    tick.textContent = normalized === "sent" ? "✓" : "✓✓";
+    tick.title = normalized.charAt(0).toUpperCase() + normalized.slice(1);
+    return tick;
+  }
+
+  function createMessageMeta(msg, type, chatType) {
+    const meta = document.createElement("div");
+    meta.className = "message-meta";
+
+    if (msg.is_edited && !msg.is_deleted) {
+      const editedEl = document.createElement("span");
+      editedEl.className = "message-edited";
+      editedEl.textContent = "(edited)";
+      meta.appendChild(editedEl);
+    }
+
+    const timeEl = document.createElement("span");
+    timeEl.classList.add("message-time");
+    timeEl.textContent = formatTime(msg.created_at);
+    meta.appendChild(timeEl);
+
+    if (chatType === "private" && type === "sent" && !msg.is_deleted) {
+      meta.appendChild(createStatusTickElement(msg.status));
+    }
+
+    return meta;
+  }
+
+  function closeAllMessageMenus() {
+    document.querySelectorAll(".message-actions.open").forEach((el) => el.classList.remove("open"));
+  }
+
+  function startInlineEdit(bubble, msg, chatType) {
+    const existingForm = bubble.querySelector(".message-edit-form");
+    if (existingForm) return;
+
+    const textEl = bubble.querySelector(".message-text");
+    if (!textEl) return;
+
+    const currentText = textEl.textContent;
+    const form = document.createElement("form");
+    form.className = "message-edit-form";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "message-edit-input";
+    input.value = currentText;
+    input.maxLength = 5000;
+
+    const actions = document.createElement("div");
+    actions.className = "message-edit-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "save-edit-btn";
+    saveBtn.textContent = "Save";
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(saveBtn);
+    form.appendChild(input);
+    form.appendChild(actions);
+
+    textEl.replaceWith(form);
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+
+    const cancelEdit = () => {
+      if (form.parentNode) form.replaceWith(textEl);
+    };
+
+    cancelBtn.addEventListener("click", cancelEdit);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") cancelEdit();
+    });
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const updated = input.value.trim();
+      if (!updated) return;
+      if (updated === currentText) {
+        cancelEdit();
+        return;
+      }
+      socket.emit("edit_message", {
+        chat_type: chatType,
+        message_id: msg.id,
+        message: updated,
+      });
+      cancelEdit();
+    });
+  }
+
+  function createMessageActions(bubble, msg, chatType) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "message-actions";
+
+    const menuBtn = document.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.className = "message-menu-btn";
+    menuBtn.title = "Message options";
+    menuBtn.setAttribute("aria-label", "Message options");
+    menuBtn.textContent = "⋮";
+
+    const dropdown = document.createElement("div");
+    dropdown.className = "message-menu-dropdown";
+
+    const isAttachment = Boolean(parseAttachment(msg.message));
+    if (!isAttachment) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "message-menu-item";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeAllMessageMenus();
+        startInlineEdit(bubble, msg, chatType);
+      });
+      dropdown.appendChild(editBtn);
+    }
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "message-menu-item delete";
+    deleteBtn.textContent = "Delete";
+    deleteBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllMessageMenus();
+      if (!window.confirm("Delete this message?")) return;
+      socket.emit("delete_message", {
+        chat_type: chatType,
+        message_id: msg.id,
+      });
+    });
+    dropdown.appendChild(deleteBtn);
+
+    menuBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const wasOpen = wrapper.classList.contains("open");
+      closeAllMessageMenus();
+      if (!wasOpen) wrapper.classList.add("open");
+    });
+
+    wrapper.appendChild(menuBtn);
+    wrapper.appendChild(dropdown);
+    return wrapper;
   }
 
   // Ek message bubble banakar feed me jodta hai.
@@ -298,15 +478,21 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const bubble = document.createElement("div");
     bubble.classList.add("message", type);
+    if (msg.id) {
+      bubble.dataset.messageId = String(msg.id);
+      bubble.dataset.chatType = "private";
+    }
 
-    const contentEl = renderMessageContent(msg.message);
-
-    const timeEl = document.createElement("span");
-    timeEl.classList.add("message-time");
-    timeEl.textContent = formatTime(msg.created_at);
+    const contentEl = renderMessageContent(msg.message, Boolean(msg.is_deleted));
+    const metaEl = createMessageMeta(msg, type, "private");
 
     bubble.appendChild(contentEl);
-    bubble.appendChild(timeEl);
+    bubble.appendChild(metaEl);
+
+    if (type === "sent" && !msg.is_deleted && msg.id) {
+      bubble.appendChild(createMessageActions(bubble, msg, "private"));
+    }
+
     messageFeed.appendChild(bubble);
     scrollToBottom();
   }
@@ -318,6 +504,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Chat header ko active chat type ke hisaab se update karo.
   function updateChatHeader() {
+    if (clearChatBtn) {
+      clearChatBtn.classList.toggle("hidden", !(activeChatType === "private" && activeChat));
+    }
+
     if (activeChatType === "group" && activeGroup) {
       chatName.textContent = "👥 " + activeGroup.name;
       chatAvatar.textContent = "👥";
@@ -433,14 +623,24 @@ document.addEventListener("DOMContentLoaded", () => {
   // Sidebar ki poori list dobara banao (users load, online change, naya message, search ke time).
   function renderUserList() {
     conversationList.textContent = "";
-    // Render Groups First
+    // Render Groups First (sorted by recent message, then creation time)
     if (userGroups && userGroups.length > 0) {
       const groupHeader = document.createElement("li");
       groupHeader.className = "conversation-section-title";
       groupHeader.textContent = "Groups";
       conversationList.appendChild(groupHeader);
 
-      userGroups.forEach(group => {
+      const sortedGroups = [...userGroups].sort((a, b) => {
+        const timeA = parseTimestamp(a.last_message_time);
+        const timeB = parseTimestamp(b.last_message_time);
+        if (timeA !== timeB) return timeB - timeA;
+        const createdA = parseTimestamp(a.created_at);
+        const createdB = parseTimestamp(b.created_at);
+        if (createdA !== createdB) return createdB - createdA;
+        return Number(b.id) - Number(a.id);
+      });
+
+      sortedGroups.forEach(group => {
         const li = document.createElement("li");
         li.className = "conversation-item";
         if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(group.id)) {
@@ -477,7 +677,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const keyword = searchInput.value.toLowerCase().trim();
-    const visibleUsers = allUsers.filter((user) => user.username.toLowerCase().includes(keyword));
+    const visibleUsers = allUsers
+      .filter((user) => user.username.toLowerCase().includes(keyword))
+      .sort((a, b) => {
+        const timeA = parseTimestamp(a.last_message_time);
+        const timeB = parseTimestamp(b.last_message_time);
+        if (timeA !== timeB) return timeB - timeA;
+
+        // If neither has messages yet, prioritize online users
+        const onlineDiff = Number(isOnline(b.id)) - Number(isOnline(a.id));
+        if (onlineDiff !== 0) return onlineDiff;
+
+        return a.username.localeCompare(b.username);
+      });
 
     if (visibleUsers.length === 0) {
       const empty = document.createElement("li");
@@ -506,7 +718,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
       allUsers = users
         .filter((user) => Number(user.id) !== Number(currentUser.id)) // khud ko hatao
-        .map((user) => ({ id: user.id, username: user.username || user.name || user.email || "User " + user.id }));
+        .map((user) => ({
+          id: user.id,
+          username: user.username || user.name || user.email || "User " + user.id,
+          last_message_time: user.last_message_time || null,
+        }));
 
       renderUserList();
     } catch (error) {
@@ -534,6 +750,8 @@ document.addEventListener("DOMContentLoaded", () => {
       messageFeed.textContent = "";
 
       if (messages.length === 0) {
+        updateUserLastMessageTime(user.id, null);
+        renderUserList();
         showFeedPlaceholder("No messages yet. Say hi!");
         return;
       }
@@ -544,10 +762,15 @@ document.addEventListener("DOMContentLoaded", () => {
         addMessageBubble(msg, type);
       });
 
+      if (socket.connected) {
+        socket.emit("mark_messages_read", { sender_id: user.id });
+      }
+
       // Sidebar preview me aakhri message dikhao
       const lastMsg = messages[messages.length - 1];
       const prefix = Number(lastMsg.sender_id) === Number(currentUser.id) ? "You: " : "";
-      setLastMessage(user.id, prefix + messagePreview(lastMsg.message), lastMsg.created_at);
+      setLastMessage(user.id, prefix + messagePreview(lastMsg), lastMsg.created_at);
+      updateUserLastMessageTime(user.id, lastMsg.created_at);
       renderUserList();
     } catch (error) {
       if (activeChat && Number(activeChat.id) === Number(requestedId)) {
@@ -670,14 +893,18 @@ document.addEventListener("DOMContentLoaded", () => {
     const isOpenChat = activeChatType === "private" && activeChat && Number(activeChat.id) === Number(fromId);
 
     if (isOpenChat) {
-      // Wahi chat khuli hai to seedha bubble add karo (real-time)
+      // Wahi chat khuli hai to seedha bubble add karo (real-time) aur read mark bhejo
       addMessageBubble(msg, "received");
+      if (socket.connected) {
+        socket.emit("mark_messages_read", { sender_id: fromId });
+      }
     } else {
       // Chat band hai (ya dusri chat khuli hai) to unread count badhao
       unreadCounts[fromId] = (unreadCounts[fromId] || 0) + 1;
     }
 
-    setLastMessage(fromId, messagePreview(msg.message), msg.created_at);
+    setLastMessage(fromId, messagePreview(msg), msg.created_at);
+    updateUserLastMessageTime(fromId, msg.created_at);
     renderUserList();
   });
 
@@ -688,8 +915,78 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeChatType === "private" && activeChat && Number(activeChat.id) === Number(toId)) {
       addMessageBubble(msg, "sent");
     }
-    setLastMessage(toId, "You: " + messagePreview(msg.message), msg.created_at);
+    setLastMessage(toId, "You: " + messagePreview(msg), msg.created_at);
+    updateUserLastMessageTime(toId, msg.created_at);
     renderUserList();
+  });
+
+  socket.on("messages_delivered", (data) => {
+    if (activeChatType !== "private" || !activeChat || Number(activeChat.id) !== Number(data.receiver_id)) {
+      return;
+    }
+    messageFeed.querySelectorAll(".message.sent .message-status.sent").forEach((tick) => {
+      tick.className = "message-status delivered";
+      tick.textContent = "✓✓";
+      tick.title = "Delivered";
+    });
+  });
+
+  socket.on("messages_read", (data) => {
+    if (activeChatType !== "private" || !activeChat || Number(activeChat.id) !== Number(data.reader_id)) {
+      return;
+    }
+    messageFeed.querySelectorAll(".message.sent .message-status").forEach((tick) => {
+      tick.className = "message-status read";
+      tick.textContent = "✓✓";
+      tick.title = "Read";
+    });
+  });
+
+  socket.on("message_edited", (data) => {
+    const bubble = messageFeed.querySelector(
+      `.message[data-message-id="${data.message_id}"][data-chat-type="${data.chat_type}"]`
+    );
+    if (!bubble) return;
+
+    const editForm = bubble.querySelector(".message-edit-form");
+    const newTextEl = renderMessageContent(data.message, false);
+    if (editForm) {
+      editForm.replaceWith(newTextEl);
+    } else {
+      const oldText = bubble.querySelector(".message-text");
+      if (oldText) oldText.replaceWith(newTextEl);
+    }
+
+    const meta = bubble.querySelector(".message-meta");
+    if (meta && !meta.querySelector(".message-edited")) {
+      const editedEl = document.createElement("span");
+      editedEl.className = "message-edited";
+      editedEl.textContent = "(edited)";
+      meta.insertBefore(editedEl, meta.firstChild);
+    }
+  });
+
+  socket.on("message_deleted", (data) => {
+    const bubble = messageFeed.querySelector(
+      `.message[data-message-id="${data.message_id}"][data-chat-type="${data.chat_type}"]`
+    );
+    if (!bubble) return;
+
+    const deletedEl = renderMessageContent("", true);
+    const editForm = bubble.querySelector(".message-edit-form");
+    const oldContent = bubble.querySelector(".message-text, .file-message");
+    if (editForm) {
+      editForm.replaceWith(deletedEl);
+    } else if (oldContent) {
+      oldContent.replaceWith(deletedEl);
+    }
+
+    const actions = bubble.querySelector(".message-actions");
+    if (actions) actions.remove();
+    const edited = bubble.querySelector(".message-edited");
+    if (edited) edited.remove();
+    const status = bubble.querySelector(".message-status");
+    if (status) status.remove();
   });
 
   // ----------------------------------------------------------
@@ -733,6 +1030,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Group message receive hone par
   socket.on("receive_group_message", (msg) => {
+    updateGroupLastMessageTime(msg.group_id, msg.created_at);
+    renderUserList();
     if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(msg.group_id)) {
       const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
       addGroupMessageBubble(msg, type);
@@ -830,6 +1129,48 @@ document.addEventListener("DOMContentLoaded", () => {
   // Mobile ka back button: wapas users list
   backBtn.addEventListener("click", () => {
     chatView.classList.remove("chat-open");
+  });
+
+  // Clear entire 1-to-1 chat
+  if (clearChatBtn) {
+    clearChatBtn.addEventListener("click", async () => {
+      if (!currentUser || activeChatType !== "private" || !activeChat) return;
+      const confirmed = window.confirm(
+        `Clear all messages with ${activeChat.username}? This cannot be undone.`
+      );
+      if (!confirmed) return;
+
+      const targetUserId = activeChat.id;
+      try {
+        clearChatBtn.disabled = true;
+        const response = await fetch(`/api/messages/${currentUser.id}/${targetUserId}`, {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.error || "Could not clear chat.");
+        }
+
+        delete lastMessages[targetUserId];
+        updateUserLastMessageTime(targetUserId, null);
+        renderUserList();
+
+        if (activeChatType === "private" && activeChat && Number(activeChat.id) === Number(targetUserId)) {
+          showFeedPlaceholder("No messages yet. Say hi!");
+        }
+        showNotice("Chat cleared.", "success");
+      } catch (err) {
+        showNotice(err.message || "Could not clear chat.", "error");
+      } finally {
+        clearChatBtn.disabled = false;
+      }
+    });
+  }
+
+  // Close open message action menus on outside click
+  document.addEventListener("click", () => {
+    closeAllMessageMenus();
   });
 
   // Search bar: type karte hi list filter (renderUserList search text khud padh leta hai)
@@ -1038,6 +1379,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const bubble = document.createElement("div");
     bubble.classList.add("message", type);
+    if (msg.id) {
+      bubble.dataset.messageId = String(msg.id);
+      bubble.dataset.chatType = "group";
+    }
 
     if (type === "received") {
       const senderTag = document.createElement("small");
@@ -1046,14 +1391,16 @@ document.addEventListener("DOMContentLoaded", () => {
       bubble.appendChild(senderTag);
     }
 
-    const contentEl = renderMessageContent(msg.message);
-
-    const timeEl = document.createElement("span");
-    timeEl.classList.add("message-time");
-    timeEl.textContent = formatTime(msg.created_at);
+    const contentEl = renderMessageContent(msg.message, Boolean(msg.is_deleted));
+    const metaEl = createMessageMeta(msg, type, "group");
 
     bubble.appendChild(contentEl);
-    bubble.appendChild(timeEl);
+    bubble.appendChild(metaEl);
+
+    if (type === "sent" && !msg.is_deleted && msg.id) {
+      bubble.appendChild(createMessageActions(bubble, msg, "group"));
+    }
+
     messageFeed.appendChild(bubble);
     scrollToBottom();
   }

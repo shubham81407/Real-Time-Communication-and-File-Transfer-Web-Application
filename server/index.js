@@ -139,7 +139,21 @@ app.get('/api/health', (req, res) => {
 // 1. All Users API (Sidebar ke liye)
 app.get('/api/users', authenticateToken, async (req, res) => {
   try {
-    const rows = await all('SELECT id, username, email FROM users');
+    const currentUserId = Number(req.user.id);
+    const rows = await all(
+      `SELECT
+        u.id,
+        u.username,
+        u.email,
+        (
+          SELECT MAX(m.created_at)
+          FROM messages m
+          WHERE (m.sender_id = u.id AND m.receiver_id = ?)
+             OR (m.sender_id = ? AND m.receiver_id = u.id)
+        ) AS last_message_time
+       FROM users u`,
+      [currentUserId, currentUserId]
+    );
     res.json(rows || []);
   } catch (err) {
     console.error('[API Error] Users fetch failed:', err.message);
@@ -175,6 +189,33 @@ app.get('/api/messages/:userId1/:userId2', authenticateToken, async (req, res) =
   } catch (err) {
     console.error('[API Error] Messages fetch failed:', err.message);
     res.status(500).json({ error: 'Database error fetching messages' });
+  }
+});
+
+// 2b. Clear / Delete Entire 1-to-1 Chat API
+app.delete('/api/messages/:userId/:otherUserId', authenticateToken, async (req, res) => {
+  const userId = Number(req.params.userId);
+  const otherUserId = Number(req.params.otherUserId);
+  const authenticatedUserId = Number(req.user.id);
+
+  if (userId !== authenticatedUserId) {
+    return res.status(403).json({ error: 'You can only clear your own conversations.' });
+  }
+  if (!Number.isSafeInteger(otherUserId) || otherUserId < 1) {
+    return res.status(400).json({ error: 'Invalid recipient user ID.' });
+  }
+
+  try {
+    const result = await run(
+      `DELETE FROM messages
+       WHERE (sender_id = ? AND receiver_id = ?)
+          OR (sender_id = ? AND receiver_id = ?)`,
+      [authenticatedUserId, otherUserId, otherUserId, authenticatedUserId]
+    );
+    res.json({ message: 'Chat cleared', deletedCount: result.changes });
+  } catch (err) {
+    console.error('[API Error] Clear chat failed:', err.message);
+    res.status(500).json({ error: 'Database error clearing chat' });
   }
 });
 
@@ -250,7 +291,16 @@ app.use((err, req, res, next) => {
 app.get('/api/users/:userId/groups', authenticateToken, async (req, res) => {
   try {
     const query = `
-      SELECT g.id, g.name, g.created_by 
+      SELECT
+        g.id,
+        g.name,
+        g.created_by,
+        g.created_at,
+        (
+          SELECT MAX(gm2.created_at)
+          FROM group_messages gm2
+          WHERE gm2.group_id = g.id
+        ) AS last_message_time
       FROM groups g
       JOIN group_members gm ON g.id = gm.group_id
       WHERE gm.user_id = ?
@@ -275,7 +325,7 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
     }
 
     const query = `
-      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.created_at, u.username as sender_name
+      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.is_edited, gm.is_deleted, gm.created_at, u.username as sender_name
       FROM group_messages gm
       JOIN users u ON gm.sender_id = u.id
       WHERE gm.group_id = ?
@@ -309,6 +359,34 @@ function emitOnlineUsers() {
   io.emit('online_users_list', Array.from(onlineUsers.keys()));
 }
 
+function emitToUser(userId, eventName, payload) {
+  const userSockets = onlineUsers.get(Number(userId));
+  if (userSockets && userSockets.size) {
+    io.to(Array.from(userSockets)).emit(eventName, payload);
+  }
+}
+
+async function markPendingMessagesDelivered(userId) {
+  try {
+    const pendingSenders = await all(
+      "SELECT DISTINCT sender_id FROM messages WHERE receiver_id = ? AND status = 'sent'",
+      [userId]
+    );
+    if (!pendingSenders.length) return;
+
+    await run(
+      "UPDATE messages SET status = 'delivered' WHERE receiver_id = ? AND status = 'sent'",
+      [userId]
+    );
+
+    pendingSenders.forEach(({ sender_id }) => {
+      emitToUser(sender_id, 'messages_delivered', { receiver_id: userId });
+    });
+  } catch (err) {
+    console.error('[Socket Error] Failed to mark pending messages delivered:', err.message);
+  }
+}
+
 function registerSocket(socket) {
   const userId = Number(socket.data.user.id);
   let userSockets = onlineUsers.get(userId);
@@ -322,6 +400,7 @@ function registerSocket(socket) {
   if (wasOffline) {
     console.log(`[Socket] User ${userId} Online hai`);
     emitOnlineUsers();
+    markPendingMessagesDelivered(userId);
   } else {
     socket.emit('online_users_list', Array.from(onlineUsers.keys()));
   }
@@ -360,26 +439,163 @@ io.on('connection', (socket) => {
       const receiver = await get('SELECT id FROM users WHERE id = ?', [receiverId]);
       if (!receiver) return socket.emit('message_error', { error: 'Recipient not found.' });
 
+      const recipientSockets = onlineUsers.get(receiverId);
+      const isRecipientOnline = Boolean(recipientSockets && recipientSockets.size);
+      const initialStatus = isRecipientOnline ? 'delivered' : 'sent';
+
       const result = await run(
-        'INSERT INTO messages (sender_id, receiver_id, message) VALUES (?, ?, ?)',
-        [senderId, receiverId, message]
+        'INSERT INTO messages (sender_id, receiver_id, message, status) VALUES (?, ?, ?, ?)',
+        [senderId, receiverId, message, initialStatus]
       );
       const savedMessage = {
         id: result.lastID,
         sender_id: senderId,
         receiver_id: receiverId,
         message,
+        status: initialStatus,
+        is_edited: 0,
+        is_deleted: 0,
         created_at: new Date().toISOString(),
       };
 
-      const recipientSockets = onlineUsers.get(receiverId);
-      if (recipientSockets && recipientSockets.size) {
+      if (isRecipientOnline) {
         io.to(Array.from(recipientSockets)).emit('receive_private_message', savedMessage);
       }
       socket.emit('message_sent_confirm', savedMessage);
     } catch (err) {
       console.error('[Socket Error] Message save failed:', err.message);
       socket.emit('message_error', { error: 'Message could not be sent.' });
+    }
+  });
+
+  socket.on('mark_messages_read', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const readerId = Number(socket.data.user.id);
+    const senderId = Number(data.sender_id);
+    if (!Number.isSafeInteger(senderId) || senderId < 1) return;
+
+    try {
+      const result = await run(
+        "UPDATE messages SET status = 'read' WHERE sender_id = ? AND receiver_id = ? AND status != 'read'",
+        [senderId, readerId]
+      );
+      if (result.changes > 0) {
+        emitToUser(senderId, 'messages_read', { reader_id: readerId, sender_id: senderId });
+      }
+    } catch (err) {
+      console.error('[Socket Error] mark_messages_read failed:', err.message);
+    }
+  });
+
+  socket.on('edit_message', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const userId = Number(socket.data.user.id);
+    const chatType = data.chat_type === 'group' ? 'group' : 'private';
+    const messageId = Number(data.message_id);
+    const newText = typeof data.message === 'string' ? data.message.trim() : '';
+
+    if (!Number.isSafeInteger(messageId) || messageId < 1 || !newText || newText.length > 5000) {
+      return socket.emit('message_error', { error: 'Invalid message edit request.' });
+    }
+
+    try {
+      if (chatType === 'group') {
+        const row = await get('SELECT id, group_id, sender_id, message, is_deleted FROM group_messages WHERE id = ?', [messageId]);
+        if (!row || Number(row.sender_id) !== userId) {
+          return socket.emit('message_error', { error: 'You can only edit your own messages.' });
+        }
+        if (row.is_deleted || String(row.message || '').startsWith('chat-attachment:')) {
+          return socket.emit('message_error', { error: 'This message cannot be edited.' });
+        }
+
+        await run('UPDATE group_messages SET message = ?, is_edited = 1 WHERE id = ? AND sender_id = ?', [newText, messageId, userId]);
+        io.to(`group_${row.group_id}`).emit('message_edited', {
+          chat_type: 'group',
+          group_id: row.group_id,
+          message_id: messageId,
+          message: newText,
+          is_edited: 1,
+        });
+      } else {
+        const row = await get('SELECT id, sender_id, receiver_id, message, is_deleted FROM messages WHERE id = ?', [messageId]);
+        if (!row || Number(row.sender_id) !== userId) {
+          return socket.emit('message_error', { error: 'You can only edit your own messages.' });
+        }
+        if (row.is_deleted || String(row.message || '').startsWith('chat-attachment:')) {
+          return socket.emit('message_error', { error: 'This message cannot be edited.' });
+        }
+
+        await run('UPDATE messages SET message = ?, is_edited = 1 WHERE id = ? AND sender_id = ?', [newText, messageId, userId]);
+        const updatePayload = {
+          chat_type: 'private',
+          sender_id: row.sender_id,
+          receiver_id: row.receiver_id,
+          message_id: messageId,
+          message: newText,
+          is_edited: 1,
+        };
+        emitToUser(row.sender_id, 'message_edited', updatePayload);
+        emitToUser(row.receiver_id, 'message_edited', updatePayload);
+      }
+    } catch (err) {
+      console.error('[Socket Error] edit_message failed:', err.message);
+      socket.emit('message_error', { error: 'Message could not be edited.' });
+    }
+  });
+
+  socket.on('delete_message', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const userId = Number(socket.data.user.id);
+    const chatType = data.chat_type === 'group' ? 'group' : 'private';
+    const messageId = Number(data.message_id);
+
+    if (!Number.isSafeInteger(messageId) || messageId < 1) {
+      return socket.emit('message_error', { error: 'Invalid message delete request.' });
+    }
+
+    try {
+      if (chatType === 'group') {
+        const row = await get('SELECT id, group_id, sender_id FROM group_messages WHERE id = ?', [messageId]);
+        if (!row || Number(row.sender_id) !== userId) {
+          return socket.emit('message_error', { error: 'You can only delete your own messages.' });
+        }
+
+        await run(
+          "UPDATE group_messages SET message = '', file_url = NULL, file_name = NULL, is_deleted = 1, is_edited = 0 WHERE id = ? AND sender_id = ?",
+          [messageId, userId]
+        );
+        io.to(`group_${row.group_id}`).emit('message_deleted', {
+          chat_type: 'group',
+          group_id: row.group_id,
+          message_id: messageId,
+          is_deleted: 1,
+        });
+      } else {
+        const row = await get('SELECT id, sender_id, receiver_id FROM messages WHERE id = ?', [messageId]);
+        if (!row || Number(row.sender_id) !== userId) {
+          return socket.emit('message_error', { error: 'You can only delete your own messages.' });
+        }
+
+        await run(
+          "UPDATE messages SET message = '', file_url = NULL, file_name = NULL, is_deleted = 1, is_edited = 0 WHERE id = ? AND sender_id = ?",
+          [messageId, userId]
+        );
+        const deletePayload = {
+          chat_type: 'private',
+          sender_id: row.sender_id,
+          receiver_id: row.receiver_id,
+          message_id: messageId,
+          is_deleted: 1,
+        };
+        emitToUser(row.sender_id, 'message_deleted', deletePayload);
+        emitToUser(row.receiver_id, 'message_deleted', deletePayload);
+      }
+    } catch (err) {
+      console.error('[Socket Error] delete_message failed:', err.message);
+      socket.emit('message_error', { error: 'Message could not be deleted.' });
     }
   });
 
@@ -433,6 +649,8 @@ io.on('connection', (socket) => {
         sender_id: senderId,
         sender_name: socket.data.user.username,
         message,
+        is_edited: 0,
+        is_deleted: 0,
         created_at: new Date().toISOString(),
       };
       io.to(`group_${groupId}`).emit('receive_group_message', savedGroupMessage);
