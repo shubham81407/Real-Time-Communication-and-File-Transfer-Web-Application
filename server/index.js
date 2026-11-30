@@ -1201,10 +1201,22 @@ io.on('connection', (socket) => {
     const data = payload && typeof payload === 'object' ? payload : {};
     const fromUserId = Number(socket.data.user.id);
     const toUserId = Number(data.toUserId);
-    activeCalls.delete(socket.id);
+    if (activeCalls.get(socket.id) === toUserId) {
+      activeCalls.delete(socket.id);
+    }
     if (!Number.isSafeInteger(toUserId) || toUserId < 1) return;
 
     emitToUser(toUserId, 'call:rejected', { fromUserId });
+  });
+
+  socket.on('call:busy', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1) return;
+
+    emitToUser(toUserId, 'call:busy', { fromUserId });
   });
 
   socket.on('call:end', async (payload) => {

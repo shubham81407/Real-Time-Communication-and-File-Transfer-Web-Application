@@ -1234,6 +1234,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Sidebar se kisi user par click: use active chat partner banao.
   function selectChat(user) {
+    if (typeof cancelActiveRecording === "function") cancelActiveRecording();
     activeChat = user;
     activeGroup = null;
     activeChatType = "private";
@@ -2318,15 +2319,17 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  function cancelActiveRecording() {
+    shouldSendRecording = false;
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+    } else {
+      stopMicStream();
+    }
+  }
+
   if (cancelRecordBtn) {
-    cancelRecordBtn.addEventListener("click", () => {
-      shouldSendRecording = false;
-      if (mediaRecorder && mediaRecorder.state !== "inactive") {
-        mediaRecorder.stop();
-      } else {
-        stopMicStream();
-      }
-    });
+    cancelRecordBtn.addEventListener("click", cancelActiveRecording);
   }
 
   if (sendRecordBtn) {
@@ -2601,6 +2604,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function selectGroupChat(group) {
+    if (typeof cancelActiveRecording === "function") cancelActiveRecording();
     activeChat = null;
     activeGroup = group;
     activeChatType = "group";
@@ -3032,7 +3036,7 @@ document.addEventListener("DOMContentLoaded", () => {
   socket.on("call:incoming", (data) => {
     if (!data || !data.fromUserId || !data.offer) return;
     if (peerConnection || pendingIncomingCall) {
-      socket.emit("call:reject", { toUserId: data.fromUserId });
+      socket.emit("call:busy", { toUserId: data.fromUserId });
       return;
     }
 
@@ -3081,6 +3085,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   socket.on("call:rejected", () => {
     showNotice("Call was declined.", "info");
+    cleanupCallState();
+  });
+
+  socket.on("call:busy", () => {
+    showNotice("User is busy on another call.", "info");
     cleanupCallState();
   });
 
