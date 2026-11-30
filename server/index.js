@@ -229,7 +229,8 @@ app.get('/api/contacts/:userId', authenticateToken, async (req, res) => {
 // 1d. Add Contact API
 app.post('/api/contacts', authenticateToken, async (req, res) => {
   const currentUserId = Number(req.user.id);
-  const contactId = Number(req.body && req.body.contact_id);
+  const body = req.body || {};
+  const contactId = Number(body.contactId !== undefined ? body.contactId : body.contact_id);
 
   if (!Number.isSafeInteger(contactId) || contactId < 1) {
     return res.status(400).json({ error: 'Invalid contact ID.' });

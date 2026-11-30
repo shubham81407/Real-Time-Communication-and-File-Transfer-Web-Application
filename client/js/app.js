@@ -1539,7 +1539,10 @@ document.addEventListener("DOMContentLoaded", () => {
           addBtn.disabled = true;
           addBtn.textContent = "Adding...";
           try {
-            const res = await apiPost("/api/contacts", { contact_id: user.id });
+            const res = await apiPost("/api/contacts", {
+              userId: currentUser.id,
+              contactId: user.id,
+            });
             if (!res.ok) throw new Error(res.data.error || "Could not add contact.");
 
             const newContact = res.data.contact || {
