@@ -300,6 +300,12 @@ body {
   font-size: 12px;
   color: var(--online);
 }
+.profile-status.connected {
+  color: var(--online);
+}
+.profile-status.reconnecting {
+  color: #f59e0b;
+}
 
 .search-box {
   padding: 10px 14px;

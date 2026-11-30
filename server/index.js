@@ -29,7 +29,10 @@ const server = http.createServer(app);
 
 // Socket.IO server initialize karna
 const io = new Server(server, {
-  cors: { origin: "*" }
+  cors: { origin: "*" },
+  pingTimeout: 20000,
+  pingInterval: 10000,
+  maxHttpBufferSize: 1e7,
 });
 
 const PORT = process.env.PORT || 3000;
@@ -148,7 +151,12 @@ app.use('/api/auth', authRoutes);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', message: 'Server is running', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    uptime: process.uptime(),
+    message: 'Server is running',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // 1. All Users API (Group creation ke liye)
@@ -684,9 +692,11 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
     let translatedText = '';
 
     // Primary: clients5.google.com (avoids gtx 429 rate limits)
+    const primaryController = new AbortController();
+    const primaryTimer = setTimeout(() => primaryController.abort(), 5000);
     try {
       const primaryUrl = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(cleanText)}`;
-      const primaryRes = await fetch(primaryUrl, { signal: AbortSignal.timeout(8000) });
+      const primaryRes = await fetch(primaryUrl, { signal: primaryController.signal });
       if (primaryRes.ok) {
         const primaryData = await primaryRes.json();
         if (Array.isArray(primaryData)) {
@@ -701,19 +711,27 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
       }
     } catch (primaryErr) {
       console.warn('[Translate Primary Warn]:', primaryErr.message);
+    } finally {
+      clearTimeout(primaryTimer);
     }
 
     // Fallback: translate.googleapis.com
     if (!translatedText) {
-      const fallbackUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanText)}`;
-      const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(8000) });
-      if (!fallbackRes.ok) {
-        throw new Error(`Translation service returned ${fallbackRes.status}`);
+      const fallbackController = new AbortController();
+      const fallbackTimer = setTimeout(() => fallbackController.abort(), 5000);
+      try {
+        const fallbackUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanText)}`;
+        const fallbackRes = await fetch(fallbackUrl, { signal: fallbackController.signal });
+        if (!fallbackRes.ok) {
+          throw new Error(`Translation service returned ${fallbackRes.status}`);
+        }
+        const fallbackData = await fallbackRes.json();
+        translatedText = Array.isArray(fallbackData) && Array.isArray(fallbackData[0])
+          ? fallbackData[0].map((segment) => (Array.isArray(segment) ? segment[0] : '')).join('')
+          : '';
+      } finally {
+        clearTimeout(fallbackTimer);
       }
-      const fallbackData = await fallbackRes.json();
-      translatedText = Array.isArray(fallbackData) && Array.isArray(fallbackData[0])
-        ? fallbackData[0].map((segment) => (Array.isArray(segment) ? segment[0] : '')).join('')
-        : '';
     }
 
     if (!translatedText) {

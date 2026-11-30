@@ -77,7 +77,9 @@ const ensureTokenVersionColumn = () => {
 
 db.serialize(() => {
   db.run('PRAGMA journal_mode = WAL');
+  db.run('PRAGMA synchronous = NORMAL');
   db.run('PRAGMA busy_timeout = 5000');
+  db.run('PRAGMA cache_size = -20000');
 
   db.run(`CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -161,6 +163,12 @@ db.serialize(() => {
   ensureColumn('users', 'public_key', 'TEXT DEFAULT NULL');
   ensureColumn('messages', 'is_encrypted', 'INTEGER DEFAULT 0');
   ensureColumn('messages', 'iv', 'TEXT DEFAULT NULL');
+
+  // Performance indexes for faster chat history, status ticks, and sidebar sorting
+  db.run('CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(receiver_id, status)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at)');
+  db.run('CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id, contact_id)');
 
   ensureTokenVersionColumn();
 });

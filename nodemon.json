@@ -1,0 +1,5 @@
+{
+  "watch": ["server/"],
+  "ext": "js,json",
+  "ignore": ["database/*", "uploads/*", "client/*", "*.db", "*.db-wal", "*.db-shm"]
+}

@@ -30,6 +30,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const myName = document.getElementById("my-name");
   const myAvatar = document.getElementById("my-avatar");
+  const connectionStatus = document.getElementById("connection-status");
   const searchInput = document.getElementById("search-input");
   const conversationList = document.getElementById("conversation-list");
 
@@ -130,6 +131,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let myE2eePrivateKey = null;
   const peerSharedKeys = new Map(); // peerUserId -> CryptoKey (AES-GCM 256)
   const peerE2eeReady = new Map(); // peerUserId -> boolean
+  const decryptedMessageCache = new Map(); // messageId -> decrypted plaintext
 
   // ----------------------------------------------------------
   // 3. HELPER FUNCTIONS
@@ -327,6 +329,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!msg || !msg.is_encrypted || !msg.iv || msg.is_deleted) {
       return msg ? msg.message : "";
     }
+    const cacheKey = msg.id ? Number(msg.id) : null;
+    if (cacheKey && decryptedMessageCache.has(cacheKey)) {
+      return decryptedMessageCache.get(cacheKey);
+    }
     try {
       const sharedKey = await getOrDeriveSharedKey(peerUserId);
       if (!sharedKey) throw new Error("Missing shared key");
@@ -337,7 +343,9 @@ document.addEventListener("DOMContentLoaded", () => {
         sharedKey,
         cipherBytes
       );
-      return new TextDecoder().decode(plainBuffer);
+      const plaintext = new TextDecoder().decode(plainBuffer);
+      if (cacheKey) decryptedMessageCache.set(cacheKey, plaintext);
+      return plaintext;
     } catch (err) {
       return "🔒 Encrypted message (from a previous session)";
     }
@@ -1010,6 +1018,7 @@ document.addEventListener("DOMContentLoaded", () => {
       li.classList.add("active");
     }
     li.dataset.name = user.username;
+    li.dataset.userId = String(user.id);
 
     // Avatar: pehla letter + (online ho to) hara badge
     const avatar = document.createElement("div");
@@ -1200,12 +1209,14 @@ document.addEventListener("DOMContentLoaded", () => {
         updateChatHeader();
       }
 
-      // Decrypt any E2EE messages locally before rendering
-      for (const msg of messages) {
-        if (msg.is_encrypted && !msg.is_deleted) {
-          msg.message = await decryptMessageForDisplay(msg, user.id);
-        }
-      }
+      // Decrypt any E2EE messages locally in parallel before rendering
+      await Promise.all(
+        messages.map(async (msg) => {
+          if (msg.is_encrypted && !msg.is_deleted) {
+            msg.message = await decryptMessageForDisplay(msg, user.id);
+          }
+        })
+      );
 
       if (!activeChat || Number(activeChat.id) !== Number(requestedId)) return;
 
@@ -1270,6 +1281,7 @@ document.addEventListener("DOMContentLoaded", () => {
     myE2eePrivateKey = null;
     peerSharedKeys.clear();
     peerE2eeReady.clear();
+    decryptedMessageCache.clear();
     Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
     Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
     searchInput.value = "";
@@ -1277,6 +1289,7 @@ document.addEventListener("DOMContentLoaded", () => {
     myE2eePrivateKey = null;
     peerSharedKeys.clear();
     peerE2eeReady.clear();
+    decryptedMessageCache.clear();
 
     // Dashboard dikhao
     myName.textContent = user.username;
@@ -1318,6 +1331,7 @@ document.addEventListener("DOMContentLoaded", () => {
     myE2eePrivateKey = null;
     peerSharedKeys.clear();
     peerE2eeReady.clear();
+    decryptedMessageCache.clear();
 
     clearUser(); // localStorage se user hatao
     conversationList.textContent = "";
@@ -1334,15 +1348,32 @@ document.addEventListener("DOMContentLoaded", () => {
   // 7. SOCKET.IO EVENT LISTENERS (server se aane wale events)
   // ----------------------------------------------------------
 
+  function setConnectionStatus(state) {
+    if (!connectionStatus) return;
+    if (state === "connected") {
+      connectionStatus.textContent = "● Connected";
+      connectionStatus.className = "profile-status connected";
+    } else {
+      connectionStatus.textContent = "● Reconnecting...";
+      connectionStatus.className = "profile-status reconnecting";
+    }
+  }
+
   // "connect": socket server se jud gaya (pehli baar ya network tootne ke baad auto-reconnect par).
   // Reconnect par server purani mapping bhool chuka hota hai, isliye dobara register karna zaroori hai.
   socket.on("connect", () => {
+    setConnectionStatus("connected");
     if (currentUser) {
       socket.emit("register_user", currentUser.id);
     }
   });
 
+  socket.on("disconnect", () => {
+    setConnectionStatus("reconnecting");
+  });
+
   socket.on("connect_error", (error) => {
+    setConnectionStatus("reconnecting");
     showNotice(error.message === "Authentication required." ? "Please log in to connect." : "Connection lost. Trying to reconnect...", "error");
     if (error.message === "Authentication required." && currentUser) endSession();
   });
@@ -1359,7 +1390,25 @@ document.addEventListener("DOMContentLoaded", () => {
   // Isse sidebar ke hare badge aur chat header ka online/offline status update hota hai.
   socket.on("online_users_list", (userIds) => {
     onlineUserIds = Array.isArray(userIds) ? userIds : [];
-    renderUserList();
+    const hasUnmessagedUsers = allUsers.some((u) => !u.last_message_time);
+    if (hasUnmessagedUsers) {
+      renderUserList();
+    } else {
+      conversationList.querySelectorAll(".conversation-item[data-user-id]").forEach((li) => {
+        const uid = li.dataset.userId;
+        const avatar = li.querySelector(".avatar");
+        if (!avatar) return;
+        const existingBadge = avatar.querySelector(".online-badge");
+        const online = isOnline(uid);
+        if (online && !existingBadge) {
+          const badge = document.createElement("span");
+          badge.className = "online-badge";
+          avatar.appendChild(badge);
+        } else if (!online && existingBadge) {
+          existingBadge.remove();
+        }
+      });
+    }
     updateChatHeader();
   });
 
@@ -1441,9 +1490,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let displayMessage = data.message;
     if (data.chat_type === "private" && data.is_encrypted && currentUser) {
+      decryptedMessageCache.delete(Number(data.message_id));
       const peerId = Number(data.sender_id) === Number(currentUser.id) ? data.receiver_id : data.sender_id;
       displayMessage = await decryptMessageForDisplay(
-        { message: data.message, is_encrypted: 1, iv: data.iv, is_deleted: 0 },
+        { id: data.message_id, message: data.message, is_encrypted: 1, iv: data.iv, is_deleted: 0 },
         peerId
       );
     }
