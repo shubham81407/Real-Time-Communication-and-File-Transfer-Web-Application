@@ -152,6 +152,10 @@ db.serialize(() => {
   ensureColumn('group_messages', 'is_edited', 'INTEGER DEFAULT 0');
   ensureColumn('group_messages', 'is_deleted', 'INTEGER DEFAULT 0');
 
+  // Stage 4: Voice note transcript support
+  ensureColumn('messages', 'transcript', 'TEXT DEFAULT NULL');
+  ensureColumn('group_messages', 'transcript', 'TEXT DEFAULT NULL');
+
   ensureTokenVersionColumn();
 });
 

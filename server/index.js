@@ -478,7 +478,7 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
     }
 
     const query = `
-      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.status, gm.is_edited, gm.is_deleted, gm.created_at, u.username as sender_name
+      SELECT gm.id, gm.group_id, gm.sender_id, gm.message, gm.transcript, gm.status, gm.is_edited, gm.is_deleted, gm.created_at, u.username as sender_name
       FROM group_messages gm
       JOIN users u ON gm.sender_id = u.id
       WHERE gm.group_id = ?
@@ -623,6 +623,66 @@ app.delete('/api/groups/:groupId/members/:userId', authenticateToken, async (req
   }
 });
 
+// 7. Translation API (English, Hindi, Gujarati)
+app.post('/api/translate', authenticateToken, async (req, res) => {
+  const { text, targetLang } = req.body || {};
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  const allowedLangs = new Set(['en', 'hi', 'gu']);
+
+  if (!cleanText || cleanText.length > 5000) {
+    return res.status(400).json({ error: 'Text to translate must be between 1 and 5000 characters.' });
+  }
+  if (!allowedLangs.has(targetLang)) {
+    return res.status(400).json({ error: 'Unsupported target language. Use en, hi, or gu.' });
+  }
+
+  try {
+    let translatedText = '';
+
+    // Primary: clients5.google.com (avoids gtx 429 rate limits)
+    try {
+      const primaryUrl = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(cleanText)}`;
+      const primaryRes = await fetch(primaryUrl, { signal: AbortSignal.timeout(8000) });
+      if (primaryRes.ok) {
+        const primaryData = await primaryRes.json();
+        if (Array.isArray(primaryData)) {
+          if (typeof primaryData[0] === 'string') {
+            translatedText = primaryData[0];
+          } else if (Array.isArray(primaryData[0])) {
+            translatedText = primaryData
+              .map((item) => (Array.isArray(item) ? item[0] : ''))
+              .join('');
+          }
+        }
+      }
+    } catch (primaryErr) {
+      console.warn('[Translate Primary Warn]:', primaryErr.message);
+    }
+
+    // Fallback: translate.googleapis.com
+    if (!translatedText) {
+      const fallbackUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanText)}`;
+      const fallbackRes = await fetch(fallbackUrl, { signal: AbortSignal.timeout(8000) });
+      if (!fallbackRes.ok) {
+        throw new Error(`Translation service returned ${fallbackRes.status}`);
+      }
+      const fallbackData = await fallbackRes.json();
+      translatedText = Array.isArray(fallbackData) && Array.isArray(fallbackData[0])
+        ? fallbackData[0].map((segment) => (Array.isArray(segment) ? segment[0] : '')).join('')
+        : '';
+    }
+
+    if (!translatedText) {
+      throw new Error('Empty translation response.');
+    }
+
+    res.json({ translatedText, targetLang });
+  } catch (err) {
+    console.error('[Translate Error]:', err.message);
+    res.status(502).json({ error: 'Translation failed. Check your internet connection and try again.' });
+  }
+});
+
 // ==========================================
 // REAL-TIME SOCKET.IO LOGIC
 // ==========================================
@@ -735,6 +795,9 @@ io.on('connection', (socket) => {
     const senderId = Number(socket.data.user.id);
     const receiverId = Number(data.receiver_id);
     const message = typeof data.message === 'string' ? data.message.trim() : '';
+    const transcript = typeof data.transcript === 'string' && data.transcript.trim()
+      ? data.transcript.trim().slice(0, 5000)
+      : null;
 
     if (!Number.isSafeInteger(receiverId) || receiverId < 1 || !message || message.length > 5000) {
       return socket.emit('message_error', { error: 'Invalid message or recipient.' });
@@ -749,8 +812,8 @@ io.on('connection', (socket) => {
       const initialStatus = isRecipientOnline ? 'delivered' : 'sent';
 
       const result = await run(
-        'INSERT INTO messages (sender_id, receiver_id, message, status) VALUES (?, ?, ?, ?)',
-        [senderId, receiverId, message, initialStatus]
+        'INSERT INTO messages (sender_id, receiver_id, message, status, transcript) VALUES (?, ?, ?, ?, ?)',
+        [senderId, receiverId, message, initialStatus, transcript]
       );
 
       // Ensure sender is in receiver's contacts so incoming messages are never lost
@@ -762,6 +825,7 @@ io.on('connection', (socket) => {
         sender_name: socket.data.user.username,
         receiver_id: receiverId,
         message,
+        transcript,
         status: initialStatus,
         is_edited: 0,
         is_deleted: 0,
@@ -942,6 +1006,9 @@ io.on('connection', (socket) => {
     const groupId = Number(data.group_id);
     const senderId = Number(socket.data.user.id);
     const message = typeof data.message === 'string' ? data.message.trim() : '';
+    const transcript = typeof data.transcript === 'string' && data.transcript.trim()
+      ? data.transcript.trim().slice(0, 5000)
+      : null;
     if (!Number.isSafeInteger(groupId) || groupId < 1 || !message || message.length > 5000) {
       return socket.emit('message_error', { error: 'Invalid group message.' });
     }
@@ -967,8 +1034,8 @@ io.on('connection', (socket) => {
       const initialStatus = hasOnlineMember ? 'delivered' : 'sent';
 
       const result = await run(
-        'INSERT INTO group_messages (group_id, sender_id, message, status) VALUES (?, ?, ?, ?)',
-        [groupId, senderId, message, initialStatus]
+        'INSERT INTO group_messages (group_id, sender_id, message, status, transcript) VALUES (?, ?, ?, ?, ?)',
+        [groupId, senderId, message, initialStatus, transcript]
       );
       const savedGroupMessage = {
         id: result.lastID,
@@ -976,6 +1043,7 @@ io.on('connection', (socket) => {
         sender_id: senderId,
         sender_name: socket.data.user.username,
         message,
+        transcript,
         status: initialStatus,
         is_edited: 0,
         is_deleted: 0,

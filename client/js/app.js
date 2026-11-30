@@ -532,6 +532,138 @@ document.addEventListener("DOMContentLoaded", () => {
     return wrapper;
   }
 
+  function isAudioAttachment(messageText) {
+    const attachment = parseAttachment(messageText);
+    if (!attachment) return false;
+    const ft = (attachment.fileType || "").toLowerCase();
+    return /\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || ft.startsWith("audio/");
+  }
+
+  function speakTranslation(text, targetLang) {
+    if (!("speechSynthesis" in window) || !text) {
+      showNotice("Speech playback is not supported in this browser.", "error");
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    const langMap = { en: "en-US", hi: "hi-IN", gu: "gu-IN" };
+    utterance.lang = langMap[targetLang] || "en-US";
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function createTranslationWidget({ bubble, isAudio, getSourceText }) {
+    const controls = document.createElement("div");
+    controls.className = "translate-controls";
+
+    const triggerBtn = document.createElement("button");
+    triggerBtn.type = "button";
+    triggerBtn.className = "translate-trigger-btn";
+    triggerBtn.textContent = isAudio ? "🌐 Translate Audio" : "🌐 Translate";
+
+    const picker = document.createElement("div");
+    picker.className = "translate-lang-picker hidden";
+
+    const langs = isAudio
+      ? [
+          { code: "en", label: "EN" },
+          { code: "hi", label: "HI" },
+          { code: "gu", label: "GU" },
+        ]
+      : [
+          { code: "en", label: "English" },
+          { code: "hi", label: "हिन्दी" },
+          { code: "gu", label: "ગુજરાતી" },
+        ];
+
+    triggerBtn.addEventListener("click", () => {
+      picker.classList.toggle("hidden");
+    });
+
+    langs.forEach(({ code, label }) => {
+      const langBtn = document.createElement("button");
+      langBtn.type = "button";
+      langBtn.className = "translate-lang-btn";
+      langBtn.textContent = label;
+
+      langBtn.addEventListener("click", async () => {
+        const sourceText = String(getSourceText() || "").trim();
+        let box = bubble.querySelector(".translation-box");
+        if (!box) {
+          box = document.createElement("div");
+          box.className = "translation-box";
+          const meta = bubble.querySelector(".message-meta");
+          if (meta) bubble.insertBefore(box, meta);
+          else bubble.appendChild(box);
+        }
+
+        if (!sourceText) {
+          box.textContent = "";
+          const emptyNote = document.createElement("div");
+          emptyNote.className = "translation-box-empty";
+          emptyNote.textContent = "No speech detected for translation.";
+          const actions = document.createElement("div");
+          actions.className = "translation-box-actions";
+          const hideBtn = document.createElement("button");
+          hideBtn.type = "button";
+          hideBtn.className = "translation-action-link";
+          hideBtn.textContent = "Hide translation";
+          hideBtn.addEventListener("click", () => box.remove());
+          actions.appendChild(hideBtn);
+          box.appendChild(emptyNote);
+          box.appendChild(actions);
+          picker.classList.add("hidden");
+          return;
+        }
+
+        const allButtons = picker.querySelectorAll("button");
+        allButtons.forEach((b) => { b.disabled = true; });
+        try {
+          const res = await apiPost("/api/translate", { text: sourceText, targetLang: code });
+          if (!res.ok) throw new Error(res.data.error || "Translation failed.");
+
+          const translated = res.data.translatedText || "";
+          box.textContent = "";
+
+          const textDiv = document.createElement("div");
+          textDiv.textContent = translated;
+          box.appendChild(textDiv);
+
+          const actions = document.createElement("div");
+          actions.className = "translation-box-actions";
+
+          if (isAudio) {
+            const listenBtn = document.createElement("button");
+            listenBtn.type = "button";
+            listenBtn.className = "translation-action-link";
+            listenBtn.textContent = "🔊 Listen";
+            listenBtn.addEventListener("click", () => speakTranslation(translated, code));
+            actions.appendChild(listenBtn);
+          }
+
+          const hideBtn = document.createElement("button");
+          hideBtn.type = "button";
+          hideBtn.className = "translation-action-link";
+          hideBtn.textContent = "Hide translation";
+          hideBtn.addEventListener("click", () => box.remove());
+          actions.appendChild(hideBtn);
+
+          box.appendChild(actions);
+          picker.classList.add("hidden");
+        } catch (err) {
+          showNotice(err.message || "Translation failed.", "error");
+        } finally {
+          allButtons.forEach((b) => { b.disabled = false; });
+        }
+      });
+
+      picker.appendChild(langBtn);
+    });
+
+    controls.appendChild(triggerBtn);
+    controls.appendChild(picker);
+    return controls;
+  }
+
   // Ek message bubble banakar feed me jodta hai.
   // msg = server ka savedMessage object ({ sender_id, receiver_id, message, created_at ... })
   // type = "sent" ya "received"
@@ -550,6 +682,32 @@ document.addEventListener("DOMContentLoaded", () => {
     const metaEl = createMessageMeta(msg, type, "private");
 
     bubble.appendChild(contentEl);
+
+    if (!msg.is_deleted) {
+      const isAttachment = Boolean(parseAttachment(msg.message));
+      const isAudio = isAudioAttachment(msg.message);
+      if (!isAttachment) {
+        bubble.appendChild(
+          createTranslationWidget({
+            bubble,
+            isAudio: false,
+            getSourceText: () => {
+              const p = bubble.querySelector(".message-text");
+              return p ? p.textContent : msg.message;
+            },
+          })
+        );
+      } else if (isAudio) {
+        bubble.appendChild(
+          createTranslationWidget({
+            bubble,
+            isAudio: true,
+            getSourceText: () => msg.transcript || "",
+          })
+        );
+      }
+    }
+
     bubble.appendChild(metaEl);
 
     if (type === "sent" && !msg.is_deleted && msg.id) {
@@ -1041,6 +1199,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const oldText = bubble.querySelector(".message-text");
       if (oldText) oldText.replaceWith(newTextEl);
     }
+    const existingTranslation = bubble.querySelector(".translation-box");
+    if (existingTranslation) existingTranslation.remove();
 
     const meta = bubble.querySelector(".message-meta");
     if (meta && !meta.querySelector(".message-edited")) {
@@ -1068,6 +1228,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const actions = bubble.querySelector(".message-actions");
     if (actions) actions.remove();
+    const translateControls = bubble.querySelector(".translate-controls");
+    if (translateControls) translateControls.remove();
+    const translationBox = bubble.querySelector(".translation-box");
+    if (translationBox) translationBox.remove();
     const edited = bubble.querySelector(".message-edited");
     if (edited) edited.remove();
     const status = bubble.querySelector(".message-status");
@@ -1661,7 +1825,14 @@ document.addEventListener("DOMContentLoaded", () => {
   searchInput.addEventListener("input", renderUserList);
 
   // Shared upload helper for files, voice notes, and camera snaps
-  async function uploadAndSendFile(fileBlob, fileName, targetGroup, targetChat, noticeLabel = "File uploaded and shared.") {
+  async function uploadAndSendFile(
+    fileBlob,
+    fileName,
+    targetGroup,
+    targetChat,
+    noticeLabel = "File uploaded and shared.",
+    transcript = null
+  ) {
     const formData = new FormData();
     formData.append("file", fileBlob, fileName);
 
@@ -1691,12 +1862,14 @@ document.addEventListener("DOMContentLoaded", () => {
         group_id: targetGroup.id,
         sender_id: currentUser.id,
         message: fileMessage,
+        transcript: transcript || null,
       });
     } else if (targetChat) {
       socket.emit("send_private_message", {
         sender_id: currentUser.id,
         receiver_id: targetChat.id,
         message: fileMessage,
+        transcript: transcript || null,
       });
     }
     showNotice(noticeLabel, "success");
@@ -1738,6 +1911,9 @@ document.addEventListener("DOMContentLoaded", () => {
   let shouldSendRecording = false;
   let recordTargetGroup = null;
   let recordTargetChat = null;
+  let speechRecognition = null;
+  let finalTranscript = "";
+  let interimTranscript = "";
 
   function formatRecordingTime(totalSeconds) {
     const mins = Math.floor(totalSeconds / 60);
@@ -1748,6 +1924,14 @@ document.addEventListener("DOMContentLoaded", () => {
   function stopMicStream() {
     clearInterval(recordingInterval);
     recordingInterval = null;
+    if (speechRecognition) {
+      try {
+        speechRecognition.stop();
+      } catch (e) {
+        // Ignore if already stopped
+      }
+      speechRecognition = null;
+    }
     if (micStream) {
       micStream.getTracks().forEach((track) => track.stop());
       micStream = null;
@@ -1780,6 +1964,33 @@ document.addEventListener("DOMContentLoaded", () => {
       audioChunks = [];
       shouldSendRecording = false;
       recordingSeconds = 0;
+      finalTranscript = "";
+      interimTranscript = "";
+
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SpeechRec) {
+        try {
+          speechRecognition = new SpeechRec();
+          speechRecognition.continuous = true;
+          speechRecognition.interimResults = true;
+          speechRecognition.onresult = (event) => {
+            let interim = "";
+            for (let i = event.resultIndex; i < event.results.length; i += 1) {
+              const part = event.results[i][0].transcript;
+              if (event.results[i].isFinal) {
+                finalTranscript += (finalTranscript ? " " : "") + part.trim();
+              } else {
+                interim += part;
+              }
+            }
+            interimTranscript = interim.trim();
+          };
+          speechRecognition.onerror = () => {};
+          speechRecognition.start();
+        } catch (e) {
+          speechRecognition = null;
+        }
+      }
 
       const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
       const supportedType = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
@@ -1802,6 +2013,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const sendFlag = shouldSendRecording;
         const targetGroup = recordTargetGroup;
         const targetChat = recordTargetChat;
+        const capturedTranscript = [finalTranscript, interimTranscript].filter(Boolean).join(" ").trim();
         stopMicStream();
 
         if (!sendFlag || chunksCopy.length === 0) return;
@@ -1813,7 +2025,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const blob = new Blob(chunksCopy, { type: mimeType });
         try {
-          await uploadAndSendFile(blob, `voice-note-${Date.now()}.${ext}`, targetGroup, targetChat, "Voice note sent.");
+          await uploadAndSendFile(
+            blob,
+            `voice-note-${Date.now()}.${ext}`,
+            targetGroup,
+            targetChat,
+            "Voice note sent.",
+            capturedTranscript || null
+          );
         } catch (err) {
           showNotice(err.message || "Voice note upload failed.", "error");
         }
@@ -2177,6 +2396,32 @@ document.addEventListener("DOMContentLoaded", () => {
     const metaEl = createMessageMeta(msg, type, "group");
 
     bubble.appendChild(contentEl);
+
+    if (!msg.is_deleted) {
+      const isAttachment = Boolean(parseAttachment(msg.message));
+      const isAudio = isAudioAttachment(msg.message);
+      if (!isAttachment) {
+        bubble.appendChild(
+          createTranslationWidget({
+            bubble,
+            isAudio: false,
+            getSourceText: () => {
+              const p = bubble.querySelector(".message-text");
+              return p ? p.textContent : msg.message;
+            },
+          })
+        );
+      } else if (isAudio) {
+        bubble.appendChild(
+          createTranslationWidget({
+            bubble,
+            isAudio: true,
+            getSourceText: () => msg.transcript || "",
+          })
+        );
+      }
+    }
+
     bubble.appendChild(metaEl);
 
     if (type === "sent" && !msg.is_deleted && msg.id) {
