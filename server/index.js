@@ -314,6 +314,50 @@ app.delete('/api/contacts/:userId/:contactId', authenticateToken, async (req, re
   }
 });
 
+// 1f. E2EE Public Key Upload & Fetch APIs
+app.post('/api/users/public-key', authenticateToken, async (req, res) => {
+  const currentUserId = Number(req.user.id);
+  const { userId, publicKey } = req.body || {};
+
+  if (userId !== undefined && Number(userId) !== currentUserId) {
+    return res.status(403).json({ error: 'You can only update your own public key.' });
+  }
+  const keyStr = typeof publicKey === 'string' ? publicKey.trim() : '';
+  if (!keyStr || keyStr.length > 4096) {
+    return res.status(400).json({ error: 'Invalid public key.' });
+  }
+
+  try {
+    const parsed = JSON.parse(keyStr);
+    if (!parsed || parsed.kty !== 'EC') {
+      return res.status(400).json({ error: 'Public key must be a valid EC JWK.' });
+    }
+    await run('UPDATE users SET public_key = ? WHERE id = ?', [keyStr, currentUserId]);
+    res.json({ message: 'Public key saved', userId: currentUserId });
+  } catch (err) {
+    console.error('[E2EE Error] Save public key failed:', err.message);
+    res.status(400).json({ error: 'Invalid public key format.' });
+  }
+});
+
+app.get('/api/users/:userId/public-key', authenticateToken, async (req, res) => {
+  const targetUserId = Number(req.params.userId);
+  if (!Number.isSafeInteger(targetUserId) || targetUserId < 1) {
+    return res.status(400).json({ error: 'Invalid user ID.' });
+  }
+
+  try {
+    const row = await get('SELECT id, public_key FROM users WHERE id = ?', [targetUserId]);
+    if (!row) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    res.json({ userId: row.id, publicKey: row.public_key || null });
+  } catch (err) {
+    console.error('[E2EE Error] Fetch public key failed:', err.message);
+    res.status(500).json({ error: 'Database error fetching public key.' });
+  }
+});
+
 // 2. Chat History API (Do users ke purane messages lana)
 app.get('/api/messages/:userId1/:userId2', authenticateToken, async (req, res) => {
   const firstUserId = Number(req.params.userId1);
@@ -699,6 +743,7 @@ io.use(async (socket, next) => {
 });
 
 const onlineUsers = new Map(); // userId -> Set of socketIds for tabs/devices
+const activeCalls = new Map(); // socketId -> peerUserId
 
 function emitOnlineUsers() {
   io.emit('online_users_list', Array.from(onlineUsers.keys()));
@@ -794,12 +839,15 @@ io.on('connection', (socket) => {
     const data = payload && typeof payload === 'object' ? payload : {};
     const senderId = Number(socket.data.user.id);
     const receiverId = Number(data.receiver_id);
-    const message = typeof data.message === 'string' ? data.message.trim() : '';
+    const isEncrypted = Boolean(data.isEncrypted && typeof data.iv === 'string' && data.iv.trim());
+    const ivValue = isEncrypted ? data.iv.trim().slice(0, 255) : null;
+    const rawMessage = typeof data.content === 'string' ? data.content : data.message;
+    const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
     const transcript = typeof data.transcript === 'string' && data.transcript.trim()
       ? data.transcript.trim().slice(0, 5000)
       : null;
 
-    if (!Number.isSafeInteger(receiverId) || receiverId < 1 || !message || message.length > 5000) {
+    if (!Number.isSafeInteger(receiverId) || receiverId < 1 || !message || message.length > 10000) {
       return socket.emit('message_error', { error: 'Invalid message or recipient.' });
     }
 
@@ -812,8 +860,8 @@ io.on('connection', (socket) => {
       const initialStatus = isRecipientOnline ? 'delivered' : 'sent';
 
       const result = await run(
-        'INSERT INTO messages (sender_id, receiver_id, message, status, transcript) VALUES (?, ?, ?, ?, ?)',
-        [senderId, receiverId, message, initialStatus, transcript]
+        'INSERT INTO messages (sender_id, receiver_id, message, status, transcript, is_encrypted, iv) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [senderId, receiverId, message, initialStatus, transcript, isEncrypted ? 1 : 0, ivValue]
       );
 
       // Ensure sender is in receiver's contacts so incoming messages are never lost
@@ -826,6 +874,8 @@ io.on('connection', (socket) => {
         receiver_id: receiverId,
         message,
         transcript,
+        is_encrypted: isEncrypted ? 1 : 0,
+        iv: ivValue,
         status: initialStatus,
         is_edited: 0,
         is_deleted: 0,
@@ -868,9 +918,12 @@ io.on('connection', (socket) => {
     const userId = Number(socket.data.user.id);
     const chatType = data.chat_type === 'group' ? 'group' : 'private';
     const messageId = Number(data.message_id);
-    const newText = typeof data.message === 'string' ? data.message.trim() : '';
+    const isEncrypted = Boolean(data.isEncrypted && typeof data.iv === 'string' && data.iv.trim());
+    const ivValue = isEncrypted ? data.iv.trim().slice(0, 255) : null;
+    const rawText = typeof data.content === 'string' ? data.content : data.message;
+    const newText = typeof rawText === 'string' ? rawText.trim() : '';
 
-    if (!Number.isSafeInteger(messageId) || messageId < 1 || !newText || newText.length > 5000) {
+    if (!Number.isSafeInteger(messageId) || messageId < 1 || !newText || newText.length > 10000) {
       return socket.emit('message_error', { error: 'Invalid message edit request.' });
     }
 
@@ -901,13 +954,18 @@ io.on('connection', (socket) => {
           return socket.emit('message_error', { error: 'This message cannot be edited.' });
         }
 
-        await run('UPDATE messages SET message = ?, is_edited = 1 WHERE id = ? AND sender_id = ?', [newText, messageId, userId]);
+        await run(
+          'UPDATE messages SET message = ?, is_edited = 1, is_encrypted = ?, iv = ? WHERE id = ? AND sender_id = ?',
+          [newText, isEncrypted ? 1 : 0, ivValue, messageId, userId]
+        );
         const updatePayload = {
           chat_type: 'private',
           sender_id: row.sender_id,
           receiver_id: row.receiver_id,
           message_id: messageId,
           message: newText,
+          is_encrypted: isEncrypted ? 1 : 0,
+          iv: ivValue,
           is_edited: 1,
         };
         emitToUser(row.sender_id, 'message_edited', updatePayload);
@@ -954,7 +1012,7 @@ io.on('connection', (socket) => {
         }
 
         await run(
-          "UPDATE messages SET message = '', file_url = NULL, file_name = NULL, is_deleted = 1, is_edited = 0 WHERE id = ? AND sender_id = ?",
+          "UPDATE messages SET message = '', file_url = NULL, file_name = NULL, is_deleted = 1, is_edited = 0, is_encrypted = 0, iv = NULL WHERE id = ? AND sender_id = ?",
           [messageId, userId]
         );
         const deletePayload = {
@@ -1085,8 +1143,102 @@ io.on('connection', (socket) => {
     }
   });
 
+  // ==========================================
+  // WEBRTC 1-TO-1 CALL SIGNALING
+  // ==========================================
+  socket.on('call:initiate', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    const callType = data.callType === 'video' ? 'video' : 'audio';
+
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1 || !data.offer) return;
+
+    const recipientSockets = onlineUsers.get(toUserId);
+    if (!recipientSockets || recipientSockets.size === 0) {
+      return socket.emit('call:user_offline', { toUserId });
+    }
+
+    activeCalls.set(socket.id, toUserId);
+    io.to(Array.from(recipientSockets)).emit('call:incoming', {
+      fromUserId,
+      fromUsername: socket.data.user.username,
+      callType,
+      offer: data.offer,
+    });
+  });
+
+  socket.on('call:answer', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1 || !data.answer) return;
+
+    activeCalls.set(socket.id, toUserId);
+    emitToUser(toUserId, 'call:answered', {
+      fromUserId,
+      answer: data.answer,
+    });
+  });
+
+  socket.on('call:ice_candidate', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1 || !data.candidate) return;
+
+    emitToUser(toUserId, 'call:ice_candidate', {
+      fromUserId,
+      candidate: data.candidate,
+    });
+  });
+
+  socket.on('call:reject', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    activeCalls.delete(socket.id);
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1) return;
+
+    emitToUser(toUserId, 'call:rejected', { fromUserId });
+  });
+
+  socket.on('call:end', async (payload) => {
+    if (!(await verifySocketSession(socket))) return;
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const toUserId = Number(data.toUserId);
+    activeCalls.delete(socket.id);
+    if (!Number.isSafeInteger(toUserId) || toUserId < 1) return;
+
+    const peerSockets = onlineUsers.get(toUserId);
+    if (peerSockets) {
+      for (const sid of peerSockets) {
+        if (activeCalls.get(sid) === fromUserId) activeCalls.delete(sid);
+      }
+    }
+    emitToUser(toUserId, 'call:ended', { fromUserId });
+  });
+
   socket.on('disconnect', () => {
     const userId = Number(socket.data.user.id);
+
+    if (activeCalls.has(socket.id)) {
+      const peerUserId = activeCalls.get(socket.id);
+      activeCalls.delete(socket.id);
+      const peerSockets = onlineUsers.get(peerUserId);
+      if (peerSockets) {
+        for (const sid of peerSockets) {
+          if (activeCalls.get(sid) === userId) activeCalls.delete(sid);
+        }
+      }
+      emitToUser(peerUserId, 'call:ended', { fromUserId: userId, reason: 'disconnected' });
+    }
+
     const userSockets = onlineUsers.get(userId);
     if (!userSockets) return;
 

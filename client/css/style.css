@@ -570,6 +570,25 @@ body {
 .chat-header-info h2 {
   font-size: 16px;
 }
+.chat-header-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.e2ee-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e7f7f3;
+  color: var(--primary-dark);
+  border: 1px solid #b8e3d6;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .chat-header-actions {
   display: flex;
   align-items: center;
@@ -1069,6 +1088,189 @@ body {
   color: #111b21;
   font-size: 18px;
   cursor: pointer;
+}
+
+.call-header-btn {
+  font-size: 18px;
+  padding: 6px 8px;
+}
+.call-header-btn:hover {
+  color: var(--primary-dark);
+}
+
+.call-incoming-dialog {
+  width: min(360px, calc(100vw - 24px));
+  margin: auto;
+}
+.call-incoming-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 28px 24px;
+}
+.call-avatar-lg {
+  width: 68px;
+  height: 68px;
+  font-size: 26px;
+}
+.call-avatar-xl {
+  width: 96px;
+  height: 96px;
+  font-size: 36px;
+}
+.call-incoming-subtitle {
+  color: var(--text-light);
+  font-size: 14px;
+}
+.call-incoming-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 10px;
+  width: 100%;
+}
+.call-accept-btn,
+.call-decline-btn {
+  flex: 1;
+  padding: 11px 16px;
+  border: none;
+  border-radius: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+}
+.call-accept-btn {
+  background: #25d366;
+}
+.call-accept-btn:hover {
+  background: #1ebe5b;
+}
+.call-decline-btn {
+  background: var(--error);
+}
+.call-decline-btn:hover {
+  background: #b92318;
+}
+
+.call-active-dialog {
+  margin: auto;
+  width: min(820px, calc(100vw - 20px));
+  height: min(620px, calc(100dvh - 24px));
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background: #111b21;
+  color: #fff;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+.call-active-dialog::backdrop {
+  background: rgba(17, 27, 33, 0.78);
+}
+.call-active-container {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.call-video-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #0b141a;
+}
+#remoteVideo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+#localVideo {
+  position: absolute;
+  right: 16px;
+  bottom: 84px;
+  width: 160px;
+  height: 115px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 2px solid rgba(255, 255, 255, 0.75);
+  background: #1c272d;
+  transform: scaleX(-1);
+  z-index: 2;
+}
+.call-voice-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+}
+.call-status-text {
+  color: #aebac1;
+  font-size: 14px;
+}
+.call-duration-timer {
+  font-size: 18px;
+  font-weight: 600;
+  color: #25d366;
+  font-variant-numeric: tabular-nums;
+}
+.call-controls {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: rgba(17, 27, 33, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  z-index: 3;
+}
+.call-ctrl-btn {
+  padding: 9px 16px;
+  border: none;
+  border-radius: 999px;
+  background: #2a3942;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.call-ctrl-btn:hover {
+  background: #374852;
+}
+.call-ctrl-btn.active-off {
+  background: #e67e22;
+}
+.call-end-btn {
+  background: var(--error);
+}
+.call-end-btn:hover {
+  background: #b92318;
+}
+
+@media (max-width: 768px) {
+  #localVideo {
+    width: 112px;
+    height: 84px;
+    right: 12px;
+    bottom: 80px;
+  }
+  .call-ctrl-btn {
+    padding: 8px 12px;
+    font-size: 12px;
+  }
 }
 
 /* Back button desktop par chhupa rehta hai */

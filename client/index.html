@@ -278,7 +278,10 @@
           <div class="avatar avatar-blue" id="chat-avatar">R</div>
 
           <div class="chat-header-info">
-            <h2 id="chat-name">Rahul Sharma</h2>
+            <div class="chat-header-title-row">
+              <h2 id="chat-name">Rahul Sharma</h2>
+              <span id="e2ee-badge" class="e2ee-badge hidden" title="Messages in this chat are end-to-end encrypted">🔒 End-to-End Encrypted</span>
+            </div>
             <span id="chat-status" class="chat-status online">online</span>
             <!-- Typing indicator placeholder: abhi hidden hai -->
             <span id="typing-indicator" class="typing-indicator hidden">
@@ -287,6 +290,24 @@
           </div>
 
           <div class="chat-header-actions">
+            <button
+              type="button"
+              id="voice-call-btn"
+              class="icon-btn call-header-btn hidden"
+              title="Voice Call"
+              aria-label="Voice Call"
+            >
+              📞
+            </button>
+            <button
+              type="button"
+              id="video-call-btn"
+              class="icon-btn call-header-btn hidden"
+              title="Video Call"
+              aria-label="Video Call"
+            >
+              📹
+            </button>
             <button
               type="button"
               id="remove-contact-btn"
@@ -483,6 +504,40 @@
     <dialog id="image-lightbox-dialog" class="image-lightbox">
       <button type="button" id="close-lightbox-btn" class="lightbox-close-btn" aria-label="Close image">✕</button>
       <img id="lightbox-image" alt="Full size snap" />
+    </dialog>
+
+    <dialog id="incoming-call-dialog" class="group-dialog call-incoming-dialog">
+      <div class="call-incoming-card">
+        <div id="incoming-caller-avatar" class="avatar avatar-me call-avatar-lg">U</div>
+        <h2 id="incoming-caller-name">Incoming Call</h2>
+        <p id="incoming-call-type" class="call-incoming-subtitle">Incoming Voice Call</p>
+        <div class="call-incoming-actions">
+          <button type="button" id="accept-call-btn" class="call-accept-btn">Accept</button>
+          <button type="button" id="reject-call-btn" class="call-decline-btn">Decline</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="active-call-dialog" class="call-active-dialog">
+      <div class="call-active-container">
+        <div id="call-video-stage" class="call-video-stage hidden">
+          <video id="remoteVideo" autoplay playsinline></video>
+          <video id="localVideo" autoplay playsinline muted></video>
+        </div>
+
+        <div id="call-voice-stage" class="call-voice-stage">
+          <div id="call-peer-avatar" class="avatar avatar-me call-avatar-xl">U</div>
+          <h2 id="call-peer-name">User</h2>
+          <p id="call-status-text" class="call-status-text">Calling...</p>
+          <span id="call-duration-timer" class="call-duration-timer">00:00</span>
+        </div>
+
+        <div class="call-controls">
+          <button type="button" id="toggle-mic-btn" class="call-ctrl-btn">Mute</button>
+          <button type="button" id="toggle-cam-btn" class="call-ctrl-btn hidden">Camera Off</button>
+          <button type="button" id="end-call-btn" class="call-ctrl-btn call-end-btn">End Call</button>
+        </div>
+      </div>
     </dialog>
 
     <!-- JS file sabse neeche, taaki pehle saara HTML ban jaye, phir JS usse access kare. -->

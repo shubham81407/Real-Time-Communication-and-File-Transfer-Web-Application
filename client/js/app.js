@@ -34,10 +34,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const conversationList = document.getElementById("conversation-list");
 
   const chatName = document.getElementById("chat-name");
+  const e2eeBadge = document.getElementById("e2ee-badge");
   const chatAvatar = document.getElementById("chat-avatar");
   const chatStatus = document.getElementById("chat-status");
   const backBtn = document.getElementById("back-btn");
   const clearChatBtn = document.getElementById("clear-chat-btn");
+  const voiceCallBtn = document.getElementById("voice-call-btn");
+  const videoCallBtn = document.getElementById("video-call-btn");
   const removeContactBtn = document.getElementById("remove-contact-btn");
   const leaveGroupBtn = document.getElementById("leave-group-btn");
   const manageGroupBtn = document.getElementById("manage-group-btn");
@@ -78,6 +81,24 @@ document.addEventListener("DOMContentLoaded", () => {
   const imageLightboxDialog = document.getElementById("image-lightbox-dialog");
   const lightboxImage = document.getElementById("lightbox-image");
   const closeLightboxBtn = document.getElementById("close-lightbox-btn");
+  const incomingCallDialog = document.getElementById("incoming-call-dialog");
+  const incomingCallerAvatar = document.getElementById("incoming-caller-avatar");
+  const incomingCallerName = document.getElementById("incoming-caller-name");
+  const incomingCallType = document.getElementById("incoming-call-type");
+  const acceptCallBtn = document.getElementById("accept-call-btn");
+  const rejectCallBtn = document.getElementById("reject-call-btn");
+  const activeCallDialog = document.getElementById("active-call-dialog");
+  const callVideoStage = document.getElementById("call-video-stage");
+  const remoteVideo = document.getElementById("remoteVideo");
+  const localVideo = document.getElementById("localVideo");
+  const callVoiceStage = document.getElementById("call-voice-stage");
+  const callPeerAvatar = document.getElementById("call-peer-avatar");
+  const callPeerName = document.getElementById("call-peer-name");
+  const callStatusText = document.getElementById("call-status-text");
+  const callDurationTimer = document.getElementById("call-duration-timer");
+  const toggleMicBtn = document.getElementById("toggle-mic-btn");
+  const toggleCamBtn = document.getElementById("toggle-cam-btn");
+  const endCallBtn = document.getElementById("end-call-btn");
   const appNotice = document.getElementById("app-notice");
   const createGroupDialog = document.getElementById("create-group-dialog");
   const createGroupForm = document.getElementById("create-group-form");
@@ -104,6 +125,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const lastMessages = {}; // { userId: { text, time } } sidebar preview ke liye
   const unreadCounts = {}; // { userId: number } jin chats ke messages abhi padhe nahi
   let noticeTimer = null;
+
+  // Stage 6: E2EE state
+  let myE2eePrivateKey = null;
+  const peerSharedKeys = new Map(); // peerUserId -> CryptoKey (AES-GCM 256)
+  const peerE2eeReady = new Map(); // peerUserId -> boolean
 
   // ----------------------------------------------------------
   // 3. HELPER FUNCTIONS
@@ -150,6 +176,171 @@ document.addEventListener("DOMContentLoaded", () => {
   // Kya ye user abhi online hai? (ids number/string kuch bhi aayein, Number() se compare)
   function isOnline(userId) {
     return onlineUserIds.map(Number).includes(Number(userId));
+  }
+
+  // ---------- Stage 6: E2EE & XSS Helpers ----------
+  function escapeHTML(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function isWebCryptoAvailable() {
+    return Boolean(window.crypto && window.crypto.subtle);
+  }
+
+  function arrayBufferToBase64(buffer) {
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return window.btoa(binary);
+  }
+
+  function base64ToUint8Array(base64) {
+    const binary = window.atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  async function ensureMyE2eeKeys(user) {
+    if (!user || !user.id || !isWebCryptoAvailable()) return;
+    const storageKey = `e2ee_keys_${user.id}`;
+    try {
+      let stored = null;
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        try {
+          stored = JSON.parse(raw);
+        } catch (e) {
+          stored = null;
+        }
+      }
+
+      if (stored && stored.publicKeyJwk && stored.privateKeyJwk) {
+        myE2eePrivateKey = await window.crypto.subtle.importKey(
+          "jwk",
+          stored.privateKeyJwk,
+          { name: "ECDH", namedCurve: "P-256" },
+          false,
+          ["deriveKey"]
+        );
+        await apiPost("/api/users/public-key", {
+          userId: user.id,
+          publicKey: JSON.stringify(stored.publicKeyJwk),
+        });
+        return;
+      }
+
+      const keyPair = await window.crypto.subtle.generateKey(
+        { name: "ECDH", namedCurve: "P-256" },
+        true,
+        ["deriveKey"]
+      );
+      const publicKeyJwk = await window.crypto.subtle.exportKey("jwk", keyPair.publicKey);
+      const privateKeyJwk = await window.crypto.subtle.exportKey("jwk", keyPair.privateKey);
+
+      localStorage.setItem(storageKey, JSON.stringify({ publicKeyJwk, privateKeyJwk }));
+      myE2eePrivateKey = keyPair.privateKey;
+
+      await apiPost("/api/users/public-key", {
+        userId: user.id,
+        publicKey: JSON.stringify(publicKeyJwk),
+      });
+    } catch (err) {
+      console.warn("[E2EE] Key initialization skipped:", err.message);
+      myE2eePrivateKey = null;
+    }
+  }
+
+  async function getOrDeriveSharedKey(peerUserId, forceRefresh = false) {
+    const peerId = Number(peerUserId);
+    if (!peerId || !myE2eePrivateKey || !isWebCryptoAvailable()) {
+      peerE2eeReady.set(peerId, false);
+      return null;
+    }
+    if (!forceRefresh && peerSharedKeys.has(peerId)) {
+      return peerSharedKeys.get(peerId);
+    }
+
+    try {
+      const res = await apiGet(`/api/users/${peerId}/public-key`);
+      if (!res.ok || !res.data || !res.data.publicKey) {
+        peerE2eeReady.set(peerId, false);
+        return null;
+      }
+
+      const peerJwk = JSON.parse(res.data.publicKey);
+      const peerPublicKey = await window.crypto.subtle.importKey(
+        "jwk",
+        peerJwk,
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        []
+      );
+
+      const sharedKey = await window.crypto.subtle.deriveKey(
+        { name: "ECDH", public: peerPublicKey },
+        myE2eePrivateKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+
+      peerSharedKeys.set(peerId, sharedKey);
+      peerE2eeReady.set(peerId, true);
+      return sharedKey;
+    } catch (err) {
+      console.warn("[E2EE] Shared key derivation failed:", err.message);
+      peerE2eeReady.set(peerId, false);
+      return null;
+    }
+  }
+
+  async function encryptTextForPeer(peerUserId, plaintext) {
+    const sharedKey = await getOrDeriveSharedKey(peerUserId);
+    if (!sharedKey) return null;
+
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const encoded = new TextEncoder().encode(plaintext);
+    const cipherBuffer = await window.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      sharedKey,
+      encoded
+    );
+
+    return {
+      content: arrayBufferToBase64(cipherBuffer),
+      iv: arrayBufferToBase64(iv),
+      isEncrypted: true,
+    };
+  }
+
+  async function decryptMessageForDisplay(msg, peerUserId) {
+    if (!msg || !msg.is_encrypted || !msg.iv || msg.is_deleted) {
+      return msg ? msg.message : "";
+    }
+    try {
+      const sharedKey = await getOrDeriveSharedKey(peerUserId);
+      if (!sharedKey) throw new Error("Missing shared key");
+      const ivBytes = base64ToUint8Array(msg.iv);
+      const cipherBytes = base64ToUint8Array(msg.message);
+      const plainBuffer = await window.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: ivBytes },
+        sharedKey,
+        cipherBytes
+      );
+      return new TextDecoder().decode(plainBuffer);
+    } catch (err) {
+      return "🔒 Encrypted message (from a previous session)";
+    }
   }
 
   // ---------- localStorage helpers ----------
@@ -460,13 +651,27 @@ document.addEventListener("DOMContentLoaded", () => {
       if (e.key === "Escape") cancelEdit();
     });
 
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const updated = input.value.trim();
       if (!updated) return;
       if (updated === currentText) {
         cancelEdit();
         return;
+      }
+      if (chatType === "private" && activeChat) {
+        const encrypted = await encryptTextForPeer(activeChat.id, updated);
+        if (encrypted) {
+          socket.emit("edit_message", {
+            chat_type: chatType,
+            message_id: msg.id,
+            content: encrypted.content,
+            iv: encrypted.iv,
+            isEncrypted: true,
+          });
+          cancelEdit();
+          return;
+        }
       }
       socket.emit("edit_message", {
         chat_type: chatType,
@@ -729,9 +934,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const isGroup = activeChatType === "group" && Boolean(activeGroup);
 
     if (clearChatBtn) clearChatBtn.classList.toggle("hidden", !isPrivate);
+    if (voiceCallBtn) voiceCallBtn.classList.toggle("hidden", !isPrivate);
+    if (videoCallBtn) videoCallBtn.classList.toggle("hidden", !isPrivate);
     if (removeContactBtn) removeContactBtn.classList.toggle("hidden", !isPrivate);
     if (manageGroupBtn) manageGroupBtn.classList.toggle("hidden", !isGroup);
     if (leaveGroupBtn) leaveGroupBtn.classList.toggle("hidden", !isGroup);
+    if (e2eeBadge) {
+      const hasE2ee = isPrivate && Boolean(peerE2eeReady.get(Number(activeChat.id)));
+      e2eeBadge.classList.toggle("hidden", !hasE2ee);
+    }
 
     if (isGroup) {
       chatName.textContent = "👥 " + activeGroup.name;
@@ -983,6 +1194,21 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      // Ensure shared key is derived before decrypting history
+      await getOrDeriveSharedKey(user.id);
+      if (activeChat && Number(activeChat.id) === Number(requestedId)) {
+        updateChatHeader();
+      }
+
+      // Decrypt any E2EE messages locally before rendering
+      for (const msg of messages) {
+        if (msg.is_encrypted && !msg.is_deleted) {
+          msg.message = await decryptMessageForDisplay(msg, user.id);
+        }
+      }
+
+      if (!activeChat || Number(activeChat.id) !== Number(requestedId)) return;
+
       // Har purane message ke liye bubble: mera bheja = sent, baaki = received
       messages.forEach((msg) => {
         const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
@@ -1019,6 +1245,9 @@ document.addEventListener("DOMContentLoaded", () => {
     renderUserList(); // active highlight + unread badge hatane ke liye
 
     chatView.classList.add("chat-open"); // mobile par chat area dikhao
+    getOrDeriveSharedKey(user.id).then(() => {
+      if (activeChat && Number(activeChat.id) === Number(user.id)) updateChatHeader();
+    });
     loadHistory(user);
     messageInput.focus();
   }
@@ -1037,10 +1266,16 @@ document.addEventListener("DOMContentLoaded", () => {
     activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
+    myE2eePrivateKey = null;
+    peerSharedKeys.clear();
+    peerE2eeReady.clear();
     Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
     Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
     searchInput.value = "";
     userGroups = [];
+    myE2eePrivateKey = null;
+    peerSharedKeys.clear();
+    peerE2eeReady.clear();
 
     // Dashboard dikhao
     myName.textContent = user.username;
@@ -1055,6 +1290,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     socket.connect();
 
+    ensureMyE2eeKeys(user);
     loadUsers(); // sidebar me baaki users laao
     loadUserGroups();
   }
@@ -1068,6 +1304,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof stopMicStream === "function") stopMicStream();
     if (typeof stopCameraStream === "function") stopCameraStream();
     if (cameraDialog && cameraDialog.open) cameraDialog.close();
+    if (typeof cleanupCallState === "function") cleanupCallState();
 
     socket.disconnect(); // WebSocket connection band; server is user ko offline maan lega
 
@@ -1077,6 +1314,9 @@ document.addEventListener("DOMContentLoaded", () => {
     activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
+    myE2eePrivateKey = null;
+    peerSharedKeys.clear();
+    peerE2eeReady.clear();
 
     clearUser(); // localStorage se user hatao
     conversationList.textContent = "";
@@ -1123,7 +1363,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // "receive_private_message": kisi ne mujhe message bheja.
-  socket.on("receive_private_message", (msg) => {
+  socket.on("receive_private_message", async (msg) => {
     const fromId = msg.sender_id;
     if (!allUsers.some((u) => Number(u.id) === Number(fromId))) {
       allUsers.push({
@@ -1131,6 +1371,10 @@ document.addEventListener("DOMContentLoaded", () => {
         username: msg.sender_name || "User " + fromId,
         last_message_time: msg.created_at,
       });
+    }
+
+    if (msg.is_encrypted && !msg.is_deleted) {
+      msg.message = await decryptMessageForDisplay(msg, fromId);
     }
 
     const isOpenChat = activeChatType === "private" && activeChat && Number(activeChat.id) === Number(fromId);
@@ -1153,8 +1397,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // "message_sent_confirm": server ne confirm kiya ki mera message save ho gaya aur bhej diya gaya.
   // Bubble yahin dikhate hain (send par nahi) taaki sirf wahi message dikhe jo sach me save hua.
-  socket.on("message_sent_confirm", (msg) => {
+  socket.on("message_sent_confirm", async (msg) => {
     const toId = msg.receiver_id;
+    if (msg.is_encrypted && !msg.is_deleted) {
+      msg.message = await decryptMessageForDisplay(msg, toId);
+    }
     if (activeChatType === "private" && activeChat && Number(activeChat.id) === Number(toId)) {
       addMessageBubble(msg, "sent");
     }
@@ -1185,14 +1432,23 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  socket.on("message_edited", (data) => {
+  socket.on("message_edited", async (data) => {
     const bubble = messageFeed.querySelector(
       `.message[data-message-id="${data.message_id}"][data-chat-type="${data.chat_type}"]`
     );
     if (!bubble) return;
 
+    let displayMessage = data.message;
+    if (data.chat_type === "private" && data.is_encrypted && currentUser) {
+      const peerId = Number(data.sender_id) === Number(currentUser.id) ? data.receiver_id : data.sender_id;
+      displayMessage = await decryptMessageForDisplay(
+        { message: data.message, is_encrypted: 1, iv: data.iv, is_deleted: 0 },
+        peerId
+      );
+    }
+
     const editForm = bubble.querySelector(".message-edit-form");
-    const newTextEl = renderMessageContent(data.message, false);
+    const newTextEl = renderMessageContent(displayMessage, false);
     if (editForm) {
       editForm.replaceWith(newTextEl);
     } else {
@@ -1241,7 +1497,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // ----------------------------------------------------------
   // 8. MESSAGE BHEJNA (send_private_message emit)
   // ----------------------------------------------------------
-  messageForm.addEventListener("submit", (event) => {
+  messageForm.addEventListener("submit", async (event) => {
     event.preventDefault(); // page reload rokna
 
     const text = messageInput.value.trim();
@@ -1256,6 +1512,9 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    messageInput.value = "";
+    messageInput.focus();
+
     // 1. Agar Group Chat open hai
     if (isGroupChat) {
       socket.emit("send_group_message", {
@@ -1264,17 +1523,26 @@ document.addEventListener("DOMContentLoaded", () => {
         message: text
       });
     } 
-    // 2. Agar Private One-to-One Chat open hai
+    // 2. Agar Private One-to-One Chat open hai (encrypt with AES-GCM when peer key exists)
     else if (isPrivateChat) {
-      socket.emit("send_private_message", {
-        sender_id: currentUser.id,
-        receiver_id: activeChat.id,
-        message: text
-      });
+      const targetId = activeChat.id;
+      const encrypted = await encryptTextForPeer(targetId, text);
+      if (encrypted) {
+        socket.emit("send_private_message", {
+          sender_id: currentUser.id,
+          receiver_id: targetId,
+          content: encrypted.content,
+          iv: encrypted.iv,
+          isEncrypted: true,
+        });
+      } else {
+        socket.emit("send_private_message", {
+          sender_id: currentUser.id,
+          receiver_id: targetId,
+          message: text,
+        });
+      }
     }
-
-    messageInput.value = "";
-    messageInput.focus();
   });
 
   // Group message receive hone par
@@ -2431,6 +2699,395 @@ document.addEventListener("DOMContentLoaded", () => {
     messageFeed.appendChild(bubble);
     scrollToBottom();
   }
+
+  // ==========================================
+  // 1-TO-1 VOICE & VIDEO CALLING (WebRTC)
+  // ==========================================
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ],
+  };
+
+  let peerConnection = null;
+  let localCallStream = null;
+  let remoteCallStream = null;
+  let callPeerUserId = null;
+  let currentCallType = "audio";
+  let pendingIncomingCall = null;
+  let pendingIceCandidates = [];
+  let callTimerInterval = null;
+  let callSeconds = 0;
+
+  function formatCallDuration(totalSeconds) {
+    const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
+    const secs = String(totalSeconds % 60).padStart(2, "0");
+    return `${mins}:${secs}`;
+  }
+
+  function startCallTimer() {
+    if (callTimerInterval) return;
+    callSeconds = 0;
+    if (callDurationTimer) callDurationTimer.textContent = "00:00";
+    callTimerInterval = setInterval(() => {
+      callSeconds += 1;
+      if (callDurationTimer) callDurationTimer.textContent = formatCallDuration(callSeconds);
+    }, 1000);
+  }
+
+  function stopCallTimer() {
+    clearInterval(callTimerInterval);
+    callTimerInterval = null;
+    callSeconds = 0;
+    if (callDurationTimer) callDurationTimer.textContent = "00:00";
+  }
+
+  function cleanupCallState() {
+    stopCallTimer();
+
+    if (localCallStream) {
+      localCallStream.getTracks().forEach((track) => track.stop());
+      localCallStream = null;
+    }
+    if (remoteCallStream) {
+      remoteCallStream.getTracks().forEach((track) => track.stop());
+      remoteCallStream = null;
+    }
+    if (localVideo) localVideo.srcObject = null;
+    if (remoteVideo) remoteVideo.srcObject = null;
+
+    if (peerConnection) {
+      peerConnection.onicecandidate = null;
+      peerConnection.ontrack = null;
+      peerConnection.onconnectionstatechange = null;
+      peerConnection.close();
+      peerConnection = null;
+    }
+
+    pendingIceCandidates = [];
+    pendingIncomingCall = null;
+    callPeerUserId = null;
+
+    if (toggleMicBtn) {
+      toggleMicBtn.textContent = "Mute";
+      toggleMicBtn.classList.remove("active-off");
+    }
+    if (toggleCamBtn) {
+      toggleCamBtn.textContent = "Camera Off";
+      toggleCamBtn.classList.remove("active-off");
+      toggleCamBtn.classList.add("hidden");
+    }
+    if (incomingCallDialog && incomingCallDialog.open) incomingCallDialog.close();
+    if (activeCallDialog && activeCallDialog.open) activeCallDialog.close();
+  }
+
+  function showActiveCallUI(peerUsername, peerId, callType, statusLabel) {
+    currentCallType = callType;
+    const isVideo = callType === "video";
+    if (callVideoStage) callVideoStage.classList.toggle("hidden", !isVideo);
+    if (callVoiceStage) callVoiceStage.classList.toggle("hidden", isVideo);
+    if (toggleCamBtn) toggleCamBtn.classList.toggle("hidden", !isVideo);
+
+    if (callPeerAvatar) {
+      callPeerAvatar.textContent = (peerUsername || "U").charAt(0).toUpperCase();
+      callPeerAvatar.className = "avatar call-avatar-xl " + colorFor(peerId || 0);
+    }
+    if (callPeerName) callPeerName.textContent = peerUsername || "User";
+    if (callStatusText) callStatusText.textContent = statusLabel;
+    if (callDurationTimer) callDurationTimer.textContent = "00:00";
+
+    if (activeCallDialog && !activeCallDialog.open) activeCallDialog.showModal();
+  }
+
+  async function flushPendingIceCandidates() {
+    if (!peerConnection || !peerConnection.remoteDescription) return;
+    while (pendingIceCandidates.length > 0) {
+      const candidate = pendingIceCandidates.shift();
+      try {
+        await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        console.warn("[WebRTC] Failed to add buffered ICE candidate:", err.message);
+      }
+    }
+  }
+
+  function createPeerConnection(targetUserId) {
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+
+    if (localCallStream) {
+      localCallStream.getTracks().forEach((track) => {
+        pc.addTrack(track, localCallStream);
+      });
+    }
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && socket.connected) {
+        socket.emit("call:ice_candidate", {
+          toUserId: targetUserId,
+          candidate: event.candidate,
+        });
+      }
+    };
+
+    pc.ontrack = (event) => {
+      if (!remoteCallStream) {
+        remoteCallStream = new MediaStream();
+      }
+      if (event.streams && event.streams[0]) {
+        event.streams[0].getTracks().forEach((track) => {
+          if (!remoteCallStream.getTracks().some((t) => t.id === track.id)) {
+            remoteCallStream.addTrack(track);
+          }
+        });
+      } else if (event.track) {
+        remoteCallStream.addTrack(event.track);
+      }
+      if (remoteVideo) {
+        remoteVideo.srcObject = remoteCallStream;
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!peerConnection) return;
+      if (pc.connectionState === "connected") {
+        if (callStatusText) callStatusText.textContent = "Connected";
+        startCallTimer();
+      } else if (pc.connectionState === "failed") {
+        showNotice("Call connection failed.", "error");
+        if (callPeerUserId && socket.connected) {
+          socket.emit("call:end", { toUserId: callPeerUserId });
+        }
+        cleanupCallState();
+      }
+    };
+
+    peerConnection = pc;
+    return pc;
+  }
+
+  async function startOutgoingCall(callType) {
+    if (!currentUser || activeChatType !== "private" || !activeChat) return;
+    if (peerConnection || pendingIncomingCall) {
+      showNotice("You are already in a call.", "error");
+      return;
+    }
+    if (!socket.connected) {
+      showNotice("Server connection is unavailable.", "error");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showNotice("Calling is not supported in this browser.", "error");
+      return;
+    }
+
+    const targetUser = activeChat;
+    callPeerUserId = targetUser.id;
+    currentCallType = callType;
+
+    try {
+      localCallStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: callType === "video",
+      });
+    } catch (err) {
+      cleanupCallState();
+      showNotice("Camera or microphone permission denied / hardware busy.", "error");
+      return;
+    }
+
+    if (localVideo && callType === "video") {
+      localVideo.srcObject = localCallStream;
+    }
+
+    showActiveCallUI(targetUser.username, targetUser.id, callType, "Calling...");
+
+    try {
+      const pc = createPeerConnection(targetUser.id);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      socket.emit("call:initiate", {
+        toUserId: targetUser.id,
+        callType,
+        offer,
+      });
+    } catch (err) {
+      cleanupCallState();
+      showNotice("Could not start the call.", "error");
+    }
+  }
+
+  if (voiceCallBtn) {
+    voiceCallBtn.addEventListener("click", () => startOutgoingCall("audio"));
+  }
+  if (videoCallBtn) {
+    videoCallBtn.addEventListener("click", () => startOutgoingCall("video"));
+  }
+
+  if (acceptCallBtn) {
+    acceptCallBtn.addEventListener("click", async () => {
+      if (!pendingIncomingCall) return;
+      const incoming = pendingIncomingCall;
+      pendingIncomingCall = null;
+      if (incomingCallDialog && incomingCallDialog.open) incomingCallDialog.close();
+
+      callPeerUserId = incoming.fromUserId;
+      currentCallType = incoming.callType === "video" ? "video" : "audio";
+
+      try {
+        localCallStream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: currentCallType === "video",
+        });
+      } catch (err) {
+        if (socket.connected) {
+          socket.emit("call:reject", { toUserId: incoming.fromUserId });
+        }
+        cleanupCallState();
+        showNotice("Camera or microphone permission denied / hardware busy.", "error");
+        return;
+      }
+
+      if (localVideo && currentCallType === "video") {
+        localVideo.srcObject = localCallStream;
+      }
+
+      showActiveCallUI(incoming.fromUsername, incoming.fromUserId, currentCallType, "Connecting...");
+
+      try {
+        const pc = createPeerConnection(incoming.fromUserId);
+        await pc.setRemoteDescription(new RTCSessionDescription(incoming.offer));
+        await flushPendingIceCandidates();
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        socket.emit("call:answer", {
+          toUserId: incoming.fromUserId,
+          answer,
+        });
+        if (callStatusText) callStatusText.textContent = "Connected";
+        startCallTimer();
+      } catch (err) {
+        if (socket.connected) {
+          socket.emit("call:end", { toUserId: incoming.fromUserId });
+        }
+        cleanupCallState();
+        showNotice("Failed to connect call.", "error");
+      }
+    });
+  }
+
+  if (rejectCallBtn) {
+    rejectCallBtn.addEventListener("click", () => {
+      if (pendingIncomingCall && socket.connected) {
+        socket.emit("call:reject", { toUserId: pendingIncomingCall.fromUserId });
+      }
+      cleanupCallState();
+    });
+  }
+
+  if (toggleMicBtn) {
+    toggleMicBtn.addEventListener("click", () => {
+      if (!localCallStream) return;
+      const audioTracks = localCallStream.getAudioTracks();
+      if (audioTracks.length === 0) return;
+      const nextEnabled = !audioTracks[0].enabled;
+      audioTracks.forEach((t) => { t.enabled = nextEnabled; });
+      toggleMicBtn.textContent = nextEnabled ? "Mute" : "Unmute";
+      toggleMicBtn.classList.toggle("active-off", !nextEnabled);
+    });
+  }
+
+  if (toggleCamBtn) {
+    toggleCamBtn.addEventListener("click", () => {
+      if (!localCallStream) return;
+      const videoTracks = localCallStream.getVideoTracks();
+      if (videoTracks.length === 0) return;
+      const nextEnabled = !videoTracks[0].enabled;
+      videoTracks.forEach((t) => { t.enabled = nextEnabled; });
+      toggleCamBtn.textContent = nextEnabled ? "Camera Off" : "Camera On";
+      toggleCamBtn.classList.toggle("active-off", !nextEnabled);
+    });
+  }
+
+  function handleEndCallClick() {
+    if (callPeerUserId && socket.connected) {
+      socket.emit("call:end", { toUserId: callPeerUserId });
+    }
+    cleanupCallState();
+  }
+
+  if (endCallBtn) {
+    endCallBtn.addEventListener("click", handleEndCallClick);
+  }
+  if (activeCallDialog) {
+    activeCallDialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      handleEndCallClick();
+    });
+  }
+
+  socket.on("call:incoming", (data) => {
+    if (!data || !data.fromUserId || !data.offer) return;
+    if (peerConnection || pendingIncomingCall) {
+      socket.emit("call:reject", { toUserId: data.fromUserId });
+      return;
+    }
+
+    pendingIncomingCall = data;
+    if (incomingCallerAvatar) {
+      incomingCallerAvatar.textContent = (data.fromUsername || "U").charAt(0).toUpperCase();
+      incomingCallerAvatar.className = "avatar call-avatar-lg " + colorFor(data.fromUserId);
+    }
+    if (incomingCallerName) incomingCallerName.textContent = data.fromUsername || "User";
+    if (incomingCallType) {
+      incomingCallType.textContent = data.callType === "video" ? "Incoming Video Call" : "Incoming Voice Call";
+    }
+    if (incomingCallDialog && !incomingCallDialog.open) incomingCallDialog.showModal();
+  });
+
+  socket.on("call:answered", async (data) => {
+    if (!peerConnection || !data || !data.answer) return;
+    try {
+      await peerConnection.setRemoteDescription(new RTCSessionDescription(data.answer));
+      await flushPendingIceCandidates();
+      if (callStatusText) callStatusText.textContent = "Connected";
+      startCallTimer();
+    } catch (err) {
+      showNotice("Failed to establish call.", "error");
+      handleEndCallClick();
+    }
+  });
+
+  socket.on("call:ice_candidate", async (data) => {
+    if (!data || !data.candidate) return;
+    if (peerConnection && peerConnection.remoteDescription) {
+      try {
+        await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
+      } catch (err) {
+        console.warn("[WebRTC] ICE candidate error:", err.message);
+      }
+    } else {
+      pendingIceCandidates.push(data.candidate);
+    }
+  });
+
+  socket.on("call:user_offline", () => {
+    showNotice("User is currently offline.", "info");
+    cleanupCallState();
+  });
+
+  socket.on("call:rejected", () => {
+    showNotice("Call was declined.", "info");
+    cleanupCallState();
+  });
+
+  socket.on("call:ended", () => {
+    showNotice("Call ended.", "info");
+    cleanupCallState();
+  });
 
   // ----------------------------------------------------------
   // 11. PAGE LOAD: user pehle se logged-in hai?
