@@ -1,8 +1,10 @@
 // ==========================================
 // SERVER ENTRY POINT (server/index.js)
 // ==========================================
+// .env file mathi port ane secret key load kariye chiye
 require('dotenv').config();
 
+// JWT_SECRET na hoy athva 32 character thi nano hoy to server start j nahi karie
 const jwtSecret = (process.env.JWT_SECRET || '').trim();
 if (!jwtSecret || jwtSecret.length < 32) {
   console.error('FATAL ERROR: JWT_SECRET must be set in .env and be at least 32 characters long.');
@@ -26,6 +28,7 @@ const {
   verifyTokenString,
 } = require('./middleware/auth');
 
+// Express app ane HTTP server banavi localtunnel mate proxy ane timeouts set kariye chiye
 const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
@@ -34,6 +37,7 @@ server.headersTimeout = 66000;
 server.requestTimeout = 60000;
 
 // Socket.IO server initialize karna
+// pingInterval ane pingTimeout hotspot ane localtunnel par connection jivant rakhva mate che
 const io = new Server(server, {
   cors: { origin: true, credentials: true },
   pingTimeout: 25000,
@@ -56,6 +60,7 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
+// chat ma kayi kayi file extensions ane MIME types allow karva te nu list
 const allowedFileTypes = {
   '.aac': ['audio/aac', 'audio/x-aac', 'audio/mp4'],
   '.csv': ['text/csv', 'application/vnd.ms-excel', 'text/plain'],
@@ -81,6 +86,7 @@ const allowedFileTypes = {
 };
 
 // Multer Storage Configuration
+// file ane voice note server par upload karva mate multer use karyu che, ane random naam thi save thay che
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     cb(null, uploadDir);
@@ -91,6 +97,7 @@ const storage = multer.diskStorage({
 });
 
 // Accept common document and raster image formats, but not active content such as HTML or SVG.
+// 10 MB sudhi ni safe file j upload thava de che, nakli extension vali file roki de che
 const upload = multer({ 
   storage,
   limits: { fileSize: 10 * 1024 * 1024 },
@@ -107,6 +114,7 @@ const upload = multer({
   },
 });
 
+// file na andar na pehla bytes (magic number) check kare che ke file sachi che ke khoti
 async function hasValidFileSignature(file) {
   const extension = path.extname(file.originalname).toLowerCase();
   const handle = await fs.promises.open(file.path, 'r');
@@ -151,12 +159,14 @@ async function hasValidFileSignature(file) {
 }
 
 // Lightweight gzip compression for text/JSON/JS/CSS over mobile hotspot & localtunnel
+// check kare che ke response text, JS, ke JSON che ke nahi jethi gzip compress kari sakay
 function shouldCompressContentType(contentType) {
   if (!contentType) return false;
   const ct = String(contentType).toLowerCase();
   return ct.includes('text/') || ct.includes('application/javascript') || ct.includes('application/json');
 }
 
+// hotspot ane localtunnel par page fast khule te mate HTML/CSS/JS/JSON ne gzip thi nano kare che
 app.use((req, res, next) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (
@@ -241,6 +251,7 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 
+// login karelo user j uploads folder mathi file, photo ke audio download kari sake che
 app.use('/uploads', authenticateToken, express.static(uploadDir, {
   maxAge: '1h',
   setHeaders: (res) => {
@@ -270,6 +281,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // 1. All Users API (Group creation ke liye)
+// badha registered users nu list ane emno last message time mokle che
 app.get('/api/users', authenticateToken, async (req, res) => {
   try {
     const currentUserId = Number(req.user.id);
@@ -295,6 +307,7 @@ app.get('/api/users', authenticateToken, async (req, res) => {
 });
 
 // 1b. Search Users API (Add Contact modal ke liye)
+// username ke email thi navo friend search karva mate aa API che
 app.get('/api/users/search', authenticateToken, async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const currentUserId = Number(req.user.id);
@@ -327,6 +340,7 @@ app.get('/api/users/search', authenticateToken, async (req, res) => {
 });
 
 // 1c. Contacts List API (Sidebar ke liye - sirf added contacts)
+// login user na sidebar ma add karela contacts lavva mate
 app.get('/api/contacts/:userId', authenticateToken, async (req, res) => {
   const requestedUserId = Number(req.params.userId);
   const currentUserId = Number(req.user.id);
@@ -360,6 +374,7 @@ app.get('/api/contacts/:userId', authenticateToken, async (req, res) => {
 });
 
 // 1d. Add Contact API
+// user na contact list ma navo friend add karva mate aa route che
 app.post('/api/contacts', authenticateToken, async (req, res) => {
   const currentUserId = Number(req.user.id);
   const body = req.body || {};
@@ -411,6 +426,7 @@ app.post('/api/contacts', authenticateToken, async (req, res) => {
 });
 
 // 1e. Remove Contact API
+// sidebar mathi koi contact ne delete karva mate aa route che
 app.delete('/api/contacts/:userId/:contactId', authenticateToken, async (req, res) => {
   const userId = Number(req.params.userId);
   const contactId = Number(req.params.contactId);
@@ -433,6 +449,7 @@ app.delete('/api/contacts/:userId/:contactId', authenticateToken, async (req, re
 });
 
 // 1f. E2EE Public Key Upload & Fetch APIs
+// user ni E2EE public key database ma save kari bijao ne notify kare che
 app.post('/api/users/public-key', authenticateToken, async (req, res) => {
   const currentUserId = Number(req.user.id);
   const { userId, publicKey } = req.body || {};
@@ -459,6 +476,7 @@ app.post('/api/users/public-key', authenticateToken, async (req, res) => {
   }
 });
 
+// same vala user ni public key lavva mate aa route che jethi shared secret key bani sake
 app.get('/api/users/:userId/public-key', authenticateToken, async (req, res) => {
   const targetUserId = Number(req.params.userId);
   if (!Number.isSafeInteger(targetUserId) || targetUserId < 1) {
@@ -478,6 +496,7 @@ app.get('/api/users/:userId/public-key', authenticateToken, async (req, res) => 
 });
 
 // 2. Chat History API (Do users ke purane messages lana)
+// be users vacche ni 1-to-1 chat history database mathi order ma lavva mate
 app.get('/api/messages/:userId1/:userId2', authenticateToken, async (req, res) => {
   const firstUserId = Number(req.params.userId1);
   const secondUserId = Number(req.params.userId2);
@@ -512,6 +531,7 @@ app.get('/api/messages/:userId1/:userId2', authenticateToken, async (req, res) =
 });
 
 // 2b. Clear / Delete Entire 1-to-1 Chat API
+// be users vacche ni aakhi chat delete kari banne na screen par clear kare che
 app.delete('/api/messages/:userId/:otherUserId', authenticateToken, async (req, res) => {
   const userId = Number(req.params.userId);
   const otherUserId = Number(req.params.otherUserId);
@@ -541,6 +561,7 @@ app.delete('/api/messages/:userId/:otherUserId', authenticateToken, async (req, 
 });
 
 // 3. Group Create API
+// navo group banavi selected members ne add kare che ane emna sidebar ma turant dekhade che
 app.post('/api/groups', authenticateToken, async (req, res) => {
   const { name, member_ids } = req.body || {};
   const createdBy = req.user.id;
@@ -592,6 +613,7 @@ app.post('/api/groups', authenticateToken, async (req, res) => {
 });
 
     // File Upload Endpoint
+    // upload thayeli file ni signature check kari safe hoy to eno URL frontend ne aape che
     app.post('/api/upload', authenticateToken, upload.single('file'), async (req, res, next) => {
   if (!req.file) {
     return res.status(400).json({ error: 'Koi file upload nahi hui' });
@@ -617,6 +639,7 @@ app.post('/api/groups', authenticateToken, async (req, res) => {
   });
 }); 
 
+// upload size limit, khoti file type ke kharab JSON body na errors JSON format ma handle kare che
 app.use((err, req, res, next) => {
   if (!err) return next();
   if (err instanceof multer.MulterError || err.code === 'LIMIT_UNEXPECTED_FILE_TYPE') {
@@ -632,6 +655,7 @@ app.use((err, req, res, next) => {
 
 
 // 4. User ke groups fetch karna
+// login user je je group ma member hoy te badha groups lavva mate
 app.get('/api/users/:userId/groups', authenticateToken, async (req, res) => {
   try {
     const query = `
@@ -657,6 +681,7 @@ app.get('/api/users/:userId/groups', authenticateToken, async (req, res) => {
 });
 
 // 5. Group chat history fetch karna
+// group ma jodayela member mate juna group messages lavva mate
 app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => {
   const groupId = Number(req.params.groupId);
   if (!Number.isSafeInteger(groupId) || groupId < 1) {
@@ -686,6 +711,7 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
 });
 
 // 5b. Group members list fetch karna
+// group na badha members ane admin ni mahiti mokalva mate
 app.get('/api/groups/:groupId/members', authenticateToken, async (req, res) => {
   const groupId = Number(req.params.groupId);
   const currentUserId = Number(req.user.id);
@@ -723,6 +749,7 @@ app.get('/api/groups/:groupId/members', authenticateToken, async (req, res) => {
 });
 
 // 5c. Admin: Add member to existing group
+// group admin biji koi vyakti ne group ma add kari sake te mate
 app.post('/api/groups/:groupId/members', authenticateToken, async (req, res) => {
   const groupId = Number(req.params.groupId);
   const targetUserId = Number(req.body && req.body.user_id);
@@ -771,6 +798,7 @@ app.post('/api/groups/:groupId/members', authenticateToken, async (req, res) => 
 });
 
 // 6. Leave Group / Admin Remove Member API
+// member pote group chhode athva admin koi member ne group mathi remove kare te mate
 app.delete('/api/groups/:groupId/members/:userId', authenticateToken, async (req, res) => {
   const groupId = Number(req.params.groupId);
   const targetUserId = Number(req.params.userId);
@@ -819,9 +847,11 @@ app.delete('/api/groups/:groupId/members/:userId', authenticateToken, async (req
 });
 
 // 7. Translation API (English, Hindi, Gujarati) with lightweight in-memory cache
+// ek j text varamvar translate na karvo pade te mate memory cache rakhyo che
 const translationCache = new Map();
 const MAX_TRANSLATION_CACHE = 200;
 
+// text athva voice transcript ne English, Hindi ke Gujarati ma translate karva mate API
 app.post('/api/translate', authenticateToken, async (req, res) => {
   const { text, targetLang } = req.body || {};
   const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -905,6 +935,7 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
 // ==========================================
 // REAL-TIME SOCKET.IO LOGIC
 // ==========================================
+// Socket.IO connection thaye te pehla browser cookie mathi user ni olakh verify kariye chiye
 io.use(async (socket, next) => {
   const token = getTokenFromCookieHeader(socket.handshake.headers.cookie);
   const verification = await verifyTokenString(token);
@@ -920,10 +951,12 @@ io.use(async (socket, next) => {
 const onlineUsers = new Map(); // userId -> Set of socketIds for tabs/devices
 const activeCalls = new Map(); // socketId -> peerUserId
 
+// badha connected users ne hal kon online che enu list mokle che
 function emitOnlineUsers() {
   io.emit('online_users_list', Array.from(onlineUsers.keys()));
 }
 
+// koi ek specific user na badha khullela tabs/devices par socket event mokle che
 function emitToUser(userId, eventName, payload) {
   const userSockets = onlineUsers.get(Number(userId));
   if (userSockets && userSockets.size) {
@@ -931,6 +964,7 @@ function emitToUser(userId, eventName, payload) {
   }
 }
 
+// user na online sockets ne group na room ma add kare che jethi live group message male
 function joinUserSocketsToGroup(userId, groupId) {
   const userSockets = onlineUsers.get(Number(userId));
   if (!userSockets) return;
@@ -940,12 +974,14 @@ function joinUserSocketsToGroup(userId, groupId) {
   }
 }
 
+// socket event na acknowledgement callback ma jawab mokalva mate helper
 function sendAck(ack, payload) {
   if (typeof ack === 'function') {
     ack(payload);
   }
 }
 
+// user offline hato tyare aavela messages ne have online thata delivered mark kare che
 async function markPendingMessagesDelivered(userId) {
   try {
     const pendingSenders = await all(
@@ -987,6 +1023,7 @@ async function markPendingMessagesDelivered(userId) {
   }
 }
 
+// user socket thi connect thaye etle ene online list ane eni badhi groups ma join kare che
 async function registerSocket(socket) {
   const userId = Number(socket.data.user.id);
   let userSockets = onlineUsers.get(userId);
@@ -1016,6 +1053,7 @@ async function registerSocket(socket) {
   }
 }
 
+// dar socket event pehla check kare che ke user no login session haju valid che ke expire thai gayo
 async function verifySocketSession(socket) {
   const verification = await verifyTokenString(socket.data.sessionToken);
   if (verification.valid) return true;
@@ -1025,6 +1063,7 @@ async function verifySocketSession(socket) {
   return false;
 }
 
+// jyare koi client Socket.IO thi server sathe connect thaye tyare aa badha events chalu thay che
 io.on('connection', (socket) => {
   console.log('[Socket] Authenticated client connected, ID:', socket.id);
   registerSocket(socket);
@@ -1034,6 +1073,7 @@ io.on('connection', (socket) => {
     if (await verifySocketSession(socket)) registerSocket(socket);
   });
 
+  // 1-to-1 private message database ma save kari samne vala user ne real-time mokle che
   socket.on('send_private_message', async (payload, ack) => {
     if (!(await verifySocketSession(socket))) return sendAck(ack, { ok: false, error: 'Session expired.' });
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1101,6 +1141,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // user chat khole tyare badha unread messages ne read (blue tick) mark kari sender ne batave che
   socket.on('mark_messages_read', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1121,6 +1162,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // sender potano j message edit kare to database update kari chat ma badhane dekhade che
   socket.on('edit_message', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1186,6 +1228,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // sender potano message delete kare to soft-delete kari badha screen mathi hatave che
   socket.on('delete_message', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1240,6 +1283,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // group member hoy to j ene group na Socket.IO room ma join karva de che
   socket.on('join_group', async (groupIdValue) => {
     if (!(await verifySocketSession(socket))) return;
     const groupId = Number(groupIdValue);
@@ -1260,6 +1304,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // user group chhode tyare eno socket group room mathi bahar nikali de che
   socket.on('leave_group', async (groupIdValue) => {
     if (!(await verifySocketSession(socket))) return;
     const groupId = Number(groupIdValue);
@@ -1267,6 +1312,7 @@ io.on('connection', (socket) => {
     await socket.leave(`group_${groupId}`);
   });
 
+  // group message save kari group na badha connected members ne ek sathe broadcast kare che
   socket.on('send_group_message', async (payload, ack) => {
     if (!(await verifySocketSession(socket))) return sendAck(ack, { ok: false, error: 'Session expired.' });
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1331,6 +1377,7 @@ io.on('connection', (socket) => {
   });
 
   // Lightweight typing indicator relay (no DB access)
+  // user type karvanu chalu kare tyare samne vala ne typing dot dekhava mate event mokle che
   socket.on('typing_start', (payload) => {
     const data = payload && typeof payload === 'object' ? payload : {};
     const fromUserId = Number(socket.data.user.id);
@@ -1357,6 +1404,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // user type karvanu bandh kare tyare typing indicator chhupava mate
   socket.on('typing_stop', (payload) => {
     const data = payload && typeof payload === 'object' ? payload : {};
     const fromUserId = Number(socket.data.user.id);
@@ -1383,6 +1431,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // group chat khuli hoy tyare group messages ne read mark kari members ne batave che
   socket.on('mark_group_messages_read', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1415,6 +1464,7 @@ io.on('connection', (socket) => {
   // ==========================================
   // WEBRTC 1-TO-1 CALL SIGNALING
   // ==========================================
+  // audio ke video call start karva WebRTC offer samne vala user sudhi pahochade che
   socket.on('call:initiate', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1438,6 +1488,7 @@ io.on('connection', (socket) => {
     });
   });
 
+  // samne valo call accept kare tyare enu WebRTC answer caller ne mokle che ane bija tabs bandh kare che
   socket.on('call:answer', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1460,6 +1511,7 @@ io.on('connection', (socket) => {
     }
   });
 
+  // P2P direct audio/video connection jova mate WebRTC ICE network candidates relay kare che
   socket.on('call:ice_candidate', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1473,6 +1525,7 @@ io.on('connection', (socket) => {
     });
   });
 
+  // user call decline kare to caller ne call:rejected mokle che
   socket.on('call:reject', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1486,6 +1539,7 @@ io.on('connection', (socket) => {
     emitToUser(toUserId, 'call:rejected', { fromUserId });
   });
 
+  // user pela thi j bija call par hoy to caller ne busy batave che
   socket.on('call:busy', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1496,6 +1550,7 @@ io.on('connection', (socket) => {
     emitToUser(toUserId, 'call:busy', { fromUserId });
   });
 
+  // koi ek user call kape tyare active call clear kari samne vala no call pan bandh kare che
   socket.on('call:end', async (payload) => {
     if (!(await verifySocketSession(socket))) return;
     const data = payload && typeof payload === 'object' ? payload : {};
@@ -1513,6 +1568,7 @@ io.on('connection', (socket) => {
     emitToUser(toUserId, 'call:ended', { fromUserId });
   });
 
+  // user browser bandh kare ke net disconnect thaye tyare active call end kari offline batave che
   socket.on('disconnect', () => {
     const userId = Number(socket.data.user.id);
 
@@ -1542,6 +1598,7 @@ io.on('connection', (socket) => {
 
 
 
+// achanak error aave to server crash na thaye te mate global error listener
 process.on('unhandledRejection', (reason) => {
   console.error('[Unhandled Rejection]:', reason);
 });
@@ -1551,6 +1608,7 @@ process.on('uncaughtException', (err) => {
 });
 
 // Server Listen (wait for SQLite initialization to finish first)
+// SQLite database ready thay etle server port par start thay che ane localhost + hotspot IP batave che
 dbReady.then(() => {
   server.listen(PORT, () => {
     console.log(`=================================`);

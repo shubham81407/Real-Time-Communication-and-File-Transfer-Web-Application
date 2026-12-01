@@ -31,6 +31,7 @@ const SALT_ROUNDS = 10;
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
 // Email: "kuch@kuch.kuch" jaisa basic format (space nahi, @ aur . hona chahiye).
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// HTTP ane localtunnel HTTPS banne par login cookie sachi rite set thay te mate options banave che
 function getCookieOptions(req) {
   const isHttps = Boolean(
     req && (req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https")
@@ -158,6 +159,7 @@ router.post("/login", async (req, res) => {
       return res.status(401).json({ error: "Invalid email/username or password." });
     }
 
+    // user mate 24 kalak sudhi chale evo JWT session token banavi cookie ma save kariye chiye
     const tokenVersion = Number(user.token_version ?? 1);
     const sessionToken = jwt.sign(
       { userId: user.id, username: user.username, tokenVersion },
@@ -184,6 +186,7 @@ router.post("/login", async (req, res) => {
   }
 });
 
+// page refresh pachi browser current login user ni mahiti mangva aa route call kare che
 router.get("/me", authenticateToken, (req, res) => {
   return res.status(200).json({
     user: {
@@ -204,6 +207,7 @@ router.post("/logout", async (req, res) => {
     const verification = await verifyTokenString(token);
     if (verification.valid && verification.user) {
       try {
+        // token_version vadharvathi juna badha JWT token automatic reject thai jay che
         await run(
           "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
           [verification.user.id]

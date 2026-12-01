@@ -9,6 +9,7 @@
 // Ye same server (jahan se page aaya) se WebSocket connection kholta hai.
 // Ye line DOMContentLoaded ke bahar hai taaki socket poore file me sab jagah mile.
 // ------------------------------------------------------------
+// WebSocket pehla try kare che ane na chale to polling par fallback thai reconnect kare che
 const socket = io({
   autoConnect: false,
   transports: ["websocket", "polling"],
@@ -162,6 +163,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // 3. HELPER FUNCTIONS
   // ----------------------------------------------------------
 
+  // database ni UTC date/time string ne local milliseconds ma badalva mate helper
   function parseTimestamp(value) {
     if (!value) return 0;
     let text = String(value);
@@ -171,11 +173,13 @@ document.addEventListener("DOMContentLoaded", () => {
     return Number.isNaN(ms) ? 0 : ms;
   }
 
+  // sidebar ma user nu list sort rahe te mate eno latest message time update kare che
   function updateUserLastMessageTime(userId, createdAt) {
     const target = allUsers.find((u) => Number(u.id) === Number(userId));
     if (target) target.last_message_time = createdAt || null;
   }
 
+  // sidebar ma group nu list sort rahe te mate eno latest message time update kare che
   function updateGroupLastMessageTime(groupId, createdAt) {
     const target = userGroups.find((g) => Number(g.id) === Number(groupId));
     if (target) target.last_message_time = createdAt || null;
@@ -206,6 +210,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ---------- Stage 6: E2EE & XSS Helpers ----------
+  // HTML special characters ne safe banave che jethi XSS attack na thaye
   function escapeHTML(str) {
     return String(str || "")
       .replace(/&/g, "&amp;")
@@ -215,10 +220,12 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/'/g, "&#39;");
   }
 
+  // check kare che ke browser ma HTTPS/localhost par WebCrypto API chalu che ke nahi
   function isWebCryptoAvailable() {
     return Boolean(window.crypto && window.crypto.subtle);
   }
 
+  // encrypted binary data ne server par mokalva mate Base64 text ma convert kare che
   function arrayBufferToBase64(buffer) {
     const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     let binary = "";
@@ -228,6 +235,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return window.btoa(binary);
   }
 
+  // server mathi aavela Base64 encrypted text ne pachu binary bytes ma badle che
   function base64ToUint8Array(base64) {
     const binary = window.atob(base64);
     const bytes = new Uint8Array(binary.length);
@@ -237,6 +245,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return bytes;
   }
 
+  // user login thay etle browser ma E2EE public/private key pair banavi public key server par mukle che
   async function ensureMyE2eeKeys(user) {
     if (!user || !user.id || !isWebCryptoAvailable()) return;
     const storageKey = `e2ee_keys_${user.id}`;
@@ -287,6 +296,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // samne vala ni public key ane potani private key milavi ek shared AES key banave che
   async function getOrDeriveSharedKey(peerUserId, forceRefresh = false) {
     const peerId = Number(peerUserId);
     try {
@@ -336,6 +346,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // message mokalta pehla browser ma encrypt karva mate aa code che
   async function encryptTextForPeer(peerUserId, plaintext) {
     const sharedKey = await getOrDeriveSharedKey(peerUserId);
     if (!sharedKey) return null;
@@ -355,6 +366,7 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
 
+  // aavela encrypted message ne shared key thi browser ma decrypt kari vachva layak banave che
   async function decryptMessageForDisplay(msg, peerUserId) {
     if (!msg || !msg.is_encrypted || !msg.iv || msg.is_deleted) {
       return msg ? msg.message : "";
@@ -401,6 +413,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ---------- localStorage helpers ----------
+  // refresh pachi pan user yaad rahe te mate browser na localStorage ma save/clear kare che
   function saveUser(user) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(user));
   }
@@ -409,6 +422,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ---------- Auth UI helpers ----------
+  // login/register form ma error ke success message dekhade che ane button loading state sambhale che
   function showMessage(element, text, type) {
     element.textContent = text;
     element.style.color = type === "success" ? "#00a884" : "";
@@ -422,12 +436,14 @@ document.addEventListener("DOMContentLoaded", () => {
     button.disabled = isLoading;
     button.textContent = isLoading ? loadingText : normalText;
   }
+  // screen par thodi var mate notification toast batave che
   function showNotice(message, type) {
     appNotice.textContent = message;
     appNotice.className = "app-notice " + (type || "");
     clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => appNotice.classList.add("hidden"), 4000);
   }
+  // Login ane Register tab vacche switch karva mate
   function switchTab(tabName) {
     tabButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tabName));
     loginForm.classList.toggle("active", tabName === "login");
@@ -436,6 +452,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Tunnel-safe HTTP request helpers with AbortController timeout + transient 502-504 retry
+  // server ne HTTP request mokalva mate common helper je timeout ane localtunnel 502 retry sambhale che
   async function apiRequest(url, options = {}) {
     const method = (options.method || "GET").toUpperCase();
     const timeoutMs = Number(options.timeoutMs) || 15000;
@@ -493,6 +510,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // JSON data sathe POST, GET, DELETE ane file upload requests mokalva na shortcut functions
   function apiPost(url, body, timeoutMs = 15000) {
     return apiRequest(url, {
       method: "POST",
@@ -534,6 +552,7 @@ document.addEventListener("DOMContentLoaded", () => {
     messageFeed.appendChild(wrapper);
   }
 
+  // upload URL sachoch same server no /uploads/ path che ke nahi te check kare che
   function safeUploadUrl(value) {
     if (typeof value !== "string" || !value) return null;
     try {
@@ -547,6 +566,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // message text mathi file/photo/voice attachment ni JSON detail alag kadhe che
   function parseAttachment(messageText) {
     const raw = String(messageText || "");
     const prefix = "chat-attachment:";
@@ -585,6 +605,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return null;
   }
 
+  // attachment audio, photo ke document hoy e pramane chat bubble andar UI banave che
   function createAttachmentElement(attachment) {
     const fileName = attachment.fileName.replace(/[\\/\0]/g, "_");
     const fileType = (attachment.fileType || "").toLowerCase();
@@ -637,6 +658,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return wrap;
   }
 
+  // sidebar ma dekhava mate message ke attachment nu nano summary text banave che
   function messagePreview(msgOrText) {
     if (msgOrText && typeof msgOrText === "object") {
       if (msgOrText.is_deleted) return "This message was deleted";
@@ -658,6 +680,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return String(msgOrText || "").slice(0, 100);
   }
 
+  // message deleted, file, ke normal text hoy e hisab thi bubble content banave che
   function renderMessageContent(messageText, isDeleted = false) {
     if (isDeleted) {
       const deletedEl = document.createElement("p");
@@ -676,6 +699,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return textEl;
   }
 
+  // WhatsApp jevo single tick (sent), double grey tick (delivered), ane blue tick (read) banave che
   function createStatusTickElement(status) {
     const tick = document.createElement("span");
     const normalized = status === "read" || status === "delivered" ? status : "sent";
@@ -685,6 +709,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return tick;
   }
 
+  // bubble ni niche (edited) label, time ane status tick jode che
   function createMessageMeta(msg, type, chatType) {
     const meta = document.createElement("div");
     meta.className = "message-meta";
@@ -708,10 +733,12 @@ document.addEventListener("DOMContentLoaded", () => {
     return meta;
   }
 
+  // screen par khullela badha message 3-dot menus bandh kare che
   function closeAllMessageMenus() {
     document.querySelectorAll(".message-actions.open").forEach((el) => el.classList.remove("open"));
   }
 
+  // message bubble andar j text edit karvanu form kholi save karta socket par edit mokle che
   function startInlineEdit(bubble, msg, chatType) {
     const existingForm = bubble.querySelector(".message-edit-form");
     if (existingForm) return;
@@ -790,6 +817,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // potana bhejela message par Edit ane Delete option valo 3-dot menu banave che
   function createMessageActions(bubble, msg, chatType) {
     const wrapper = document.createElement("div");
     wrapper.className = "message-actions";
@@ -845,6 +873,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return wrapper;
   }
 
+  // check kare che ke message voice note ke audio attachment che ke nahi
   function isAudioAttachment(messageText) {
     const attachment = parseAttachment(messageText);
     if (!attachment) return false;
@@ -860,6 +889,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let speechDelayTimer = null;
   let speechKeepAliveTimer = null;
 
+  // browser ni speechSynthesis voices list load kari cache ma store kare che
   function loadSpeechVoices() {
     if (!("speechSynthesis" in window)) return [];
     const voices = window.speechSynthesis.getVoices();
@@ -878,6 +908,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // target bhasha (en-US, hi-IN, gu-IN) sathe match thato best voice shoddhe che
   function pickSpeechVoice(voices, locale) {
     if (!Array.isArray(voices) || voices.length === 0) return null;
     const normalizedTarget = String(locale || "en-US").replace(/_/g, "-").toLowerCase();
@@ -895,6 +926,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return prefixMatches.find((v) => v.localService) || prefixMatches[0];
   }
 
+  // bolvanu bandh thay ke cancel thay tyare timers ane Listen button reset kare che
   function resetActiveSpeechState() {
     if (speechDelayTimer) {
       clearTimeout(speechDelayTimer);
@@ -912,6 +944,7 @@ document.addEventListener("DOMContentLoaded", () => {
     activeSpeechUtterance = null;
   }
 
+  // translate karela voice note text ne Listen button dabavta browser ma vachi sambhlave che
   function speakTranslation(text, targetLang, triggerButton = null) {
     if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined" || !text) {
       showNotice("Speech playback is not supported in this browser.", "error");
@@ -992,6 +1025,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }, delayMs);
   }
 
+  // message bubble niche English, Hindi ane Gujarati translate karvano widget banave che
   function createTranslationWidget({ bubble, isAudio, getSourceText }) {
     const controls = document.createElement("div");
     controls.className = "translate-controls";
@@ -1168,10 +1202,12 @@ document.addEventListener("DOMContentLoaded", () => {
     lastMessages[userId] = { text: text, time: formatTime(createdAt) };
   }
 
+  // group chat nu chellu message ane time sidebar mate save kare che
   function setLastGroupMessage(groupId, text, createdAt) {
     lastGroupMessages[groupId] = { text: text, time: formatTime(createdAt) };
   }
 
+  // chat header mathi typing... lakhelu chhupavi pachu online/offline status batave che
   function hideTypingIndicator() {
     clearTimeout(typingHideTimer);
     typingHideTimer = null;
@@ -1179,6 +1215,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (chatStatus) chatStatus.classList.remove("hidden");
   }
 
+  // samne valo type kare tyare header ma typing indicator dekhade che
   function showTypingIndicator(labelText = "typing") {
     if (!typingIndicator) return;
     if (typingText) typingText.textContent = labelText;
@@ -1188,6 +1225,7 @@ document.addEventListener("DOMContentLoaded", () => {
     typingHideTimer = setTimeout(hideTypingIndicator, 2800);
   }
 
+  // typing bandh kariye tyare server ne typing_stop event mokle che
   function emitTypingStop() {
     if (!isCurrentlyTyping || !socket.connected) {
       isCurrentlyTyping = false;
@@ -1253,6 +1291,7 @@ document.addEventListener("DOMContentLoaded", () => {
     attachBtn.setAttribute("aria-disabled", String(!enabled));
   }
 
+  // page reload thaye tyare /api/auth/me call kari check kare che ke user pehla thi login che ke nahi
   async function restoreSession() {
     const response = await apiGet("/api/auth/me");
 
@@ -1641,6 +1680,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // 7. SOCKET.IO EVENT LISTENERS (server se aane wale events)
   // ----------------------------------------------------------
 
+  // top profile niche socket Connected ke Reconnecting status label update kare che
   function setConnectionStatus(state) {
     if (!connectionStatus) return;
     if (state === "connected") {
@@ -1675,6 +1715,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // koi friend potani E2EE key update kare to juno shared key cache clear kari navo key lave che
   socket.on("user_public_key_updated", (data) => {
     const uid = data && Number(data.userId);
     if (!uid) return;
@@ -1687,6 +1728,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // koi chat clear kare to banne users na screen mathi messages turant saf thai jay che
   socket.on("chat_cleared", (data) => {
     const peerId = data && Number(data.peerUserId);
     if (!peerId) return;
@@ -1698,6 +1740,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // samne thi typing_status aave to chat header ma typing indicator dekhade che ke chhupave che
   socket.on("typing_status", (data) => {
     if (!data || !currentUser || Number(data.user_id) === Number(currentUser.id)) return;
     if (data.chat_type === "private") {
@@ -1713,10 +1756,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // network ke server disconnect thaye tyare Reconnecting status batave che
   socket.on("disconnect", () => {
     setConnectionStatus("reconnecting");
   });
 
+  // socket connect na thai sake to session check kare che ke internet error batave che
   socket.on("connect_error", (error) => {
     setConnectionStatus("reconnecting");
     if (error.message === "Authentication required.") {
@@ -1730,11 +1775,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // session expire ke logout thai gayo hoy to user ne login page par pacho mokle che
   socket.on("session_expired", (data) => {
     showNotice(data.message || "Your session expired. Please log in again.", "error");
     endSession();
   });
 
+  // server par message ke group error aave to screen par notice batave che
   socket.on("message_error", (data) => showNotice(data.error || "Message could not be sent.", "error"));
   socket.on("group_error", (data) => showNotice(data.error || "Group action was not allowed.", "error"));
 
@@ -1814,6 +1861,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderUserList();
   });
 
+  // samne valo online aavi jay to potana sent message par double grey tick (delivered) lagave che
   socket.on("messages_delivered", (data) => {
     if (activeChatType !== "private" || !activeChat || Number(activeChat.id) !== Number(data.receiver_id)) {
       return;
@@ -1825,6 +1873,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // samne valo message vachi le etle potana sent message par blue double tick (read) lagave che
   socket.on("messages_read", (data) => {
     if (activeChatType !== "private" || !activeChat || Number(activeChat.id) !== Number(data.reader_id)) {
       return;
@@ -1836,6 +1885,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // server thi message_edited aave to bubble nu text update kari (edited) tag jode che
   socket.on("message_edited", async (data) => {
     const bubble = messageFeed.querySelector(
       `.message[data-message-id="${data.message_id}"][data-chat-type="${data.chat_type}"]`
@@ -1891,6 +1941,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // server thi message_deleted aave to message content hatai "This message was deleted" batave che
   socket.on("message_deleted", (data) => {
     const bubble = messageFeed.querySelector(
       `.message[data-message-id="${data.message_id}"][data-chat-type="${data.chat_type}"]`
@@ -1934,6 +1985,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // ----------------------------------------------------------
   // 8. MESSAGE BHEJNA (send_private_message emit)
   // ----------------------------------------------------------
+  // message box ma type karta samne vala ne typing_start ane bandh karta typing_stop mokle che
   let typingStopTimer = null;
   if (messageInput) {
     messageInput.addEventListener("input", () => {
@@ -1957,6 +2009,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Send button dabavta group ke private chat ma message (encrypted hoy to encrypt kari) mokle che
   messageForm.addEventListener("submit", async (event) => {
     event.preventDefault(); // page reload rokna
 
@@ -2051,6 +2104,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderUserList();
   });
 
+  // group na messages delivered thai gaya hoy to double tick update kare che
   socket.on("group_messages_delivered", (data) => {
     if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(data.group_id)) {
       return;
@@ -2062,6 +2116,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // group ma members message vachi le to blue tick update kare che
   socket.on("group_messages_read", (data) => {
     if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(data.group_id)) {
       return;
@@ -2073,6 +2128,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // koi aapne nava group ma add kare to page refresh vagar sidebar ma group dekhade che
   socket.on("group_added", (data) => {
     if (!data || !data.group) return;
     if (!userGroups.some((g) => Number(g.id) === Number(data.group.id))) {
@@ -2082,6 +2138,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // admin group mathi remove kare to sidebar mathi group hatavi chat bandh kare che
   socket.on("group_removed", (data) => {
     if (!data || !data.groupId) return;
     userGroups = userGroups.filter((g) => Number(g.id) !== Number(data.groupId));
@@ -2262,6 +2319,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Manage Group Members modal (view members; admin can add/remove)
+  // group members dialog ma current members ane admin mate nava members add karvano UI bhare che
   async function loadManageGroupModal() {
     if (!currentUser || activeChatType !== "group" || !activeGroup) return;
     const groupId = activeGroup.id;
@@ -2449,6 +2507,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // ==========================================
   let contactSearchTimer = null;
 
+  // Add Contact popup ma search message ke error text batava mate helper
   function renderContactSearchMessage(text) {
     contactSearchResults.textContent = "";
     const msg = document.createElement("p");
@@ -2457,6 +2516,7 @@ document.addEventListener("DOMContentLoaded", () => {
     contactSearchResults.appendChild(msg);
   }
 
+  // username ke email thi server par users search kari Add button sathe list batave che
   async function searchContacts(query) {
     if (!currentUser) return;
     const trimmed = query.trim();
@@ -2569,6 +2629,7 @@ document.addEventListener("DOMContentLoaded", () => {
   searchInput.addEventListener("input", renderUserList);
 
   // Shared upload helper for files, voice notes, and camera snaps
+  // koi pan file, voice note ke camera photo /api/upload par mokli chat ma link share kare che
   async function uploadAndSendFile(
     fileBlob,
     fileName,
@@ -2684,12 +2745,14 @@ document.addEventListener("DOMContentLoaded", () => {
   let finalTranscript = "";
   let interimTranscript = "";
 
+  // recording chalu hoy tyare second nu timer 0:05 jeva format ma batave che
   function formatRecordingTime(totalSeconds) {
     const mins = Math.floor(totalSeconds / 60);
     const secs = String(totalSeconds % 60).padStart(2, "0");
     return `${mins}:${secs}`;
   }
 
+  // voice recording bandh thay tyare mic, speech recognition ane timer clean kare che
   function stopMicStream() {
     clearInterval(recordingInterval);
     recordingInterval = null;
@@ -2709,6 +2772,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (messageForm) messageForm.classList.remove("hidden");
   }
 
+  // mic button dabavta audio record karvanu ane sathe speech-to-text transcript pakadvanu chalu kare che
   if (micBtn) {
     micBtn.addEventListener("click", async () => {
       if (!currentUser) return;
@@ -2833,6 +2897,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // user Cancel dabave ke chat badle to chalu voice recording mokalya vagar bandh kare che
   function cancelActiveRecording() {
     shouldSendRecording = false;
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
@@ -2867,6 +2932,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let snapTargetGroup = null;
   let snapTargetChat = null;
 
+  // padelo photo preview ane temporary object URL saf karva mate
   function clearSnapPreview() {
     if (capturedPreviewUrl) {
       URL.revokeObjectURL(capturedPreviewUrl);
@@ -2884,6 +2950,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (sendSnapBtn) sendSnapBtn.classList.add("hidden");
   }
 
+  // camera bandh kare tyare video stream tracks stop kari preview saf kare che
   function stopCameraStream() {
     if (cameraStream) {
       cameraStream.getTracks().forEach((track) => track.stop());
@@ -2893,6 +2960,7 @@ document.addEventListener("DOMContentLoaded", () => {
     clearSnapPreview();
   }
 
+  // browser mathi camera permission mangi live video modal ma chalu kare che
   async function startCameraStream() {
     if (cameraStream) {
       cameraStream.getTracks().forEach((track) => track.stop());
@@ -2947,6 +3015,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // canvas upar live camera frame padine JPEG image blob banave che
   if (captureSnapBtn) {
     captureSnapBtn.addEventListener("click", () => {
       if (!cameraVideo || !cameraCanvas || !cameraVideo.videoWidth) return;
@@ -3022,6 +3091,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // GROUP CHAT MANAGEMENT LOGIC
   // ==========================================
 
+  // New Group button dabavta users nu list lavi checkbox dialog khole che
   const createGroupBtn = document.getElementById("create-group-btn");
   if (createGroupBtn) {
     createGroupBtn.addEventListener("click", async () => {
@@ -3070,6 +3140,7 @@ document.addEventListener("DOMContentLoaded", () => {
     groupError.textContent = "";
   });
 
+  // Create Group form submit karta server par group banave che ane sidebar update kare che
   createGroupForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const name = groupNameInput.value.trim();
@@ -3105,6 +3176,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // login user na badha groups server mathi lavi sidebar ma batave che
   async function loadUserGroups() {
     if (!currentUser) return;
     try {
@@ -3117,6 +3189,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // sidebar mathi group par click thay etle group room join kari juna messages load kare che
   async function selectGroupChat(group) {
     if (typeof cancelActiveRecording === "function") cancelActiveRecording();
     emitTypingStop();
@@ -3171,6 +3244,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // group message no bubble sender na naam sathe chat feed ma add kare che
   function addGroupMessageBubble(msg, type) {
     if (msg.id && messageFeed.querySelector(`.message[data-message-id="${msg.id}"][data-chat-type="group"]`)) {
       return;
@@ -3235,6 +3309,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // ==========================================
   // 1-TO-1 VOICE & VIDEO CALLING (WebRTC)
   // ==========================================
+  // NAT/firewall paar karva WebRTC mate STUN servers nu configuration
   const RTC_CONFIG = {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
@@ -3254,12 +3329,14 @@ document.addEventListener("DOMContentLoaded", () => {
   let callTimerInterval = null;
   let callSeconds = 0;
 
+  // call duration seconds ne MM:SS format ma badle che
   function formatCallDuration(totalSeconds) {
     const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
     const secs = String(totalSeconds % 60).padStart(2, "0");
     return `${mins}:${secs}`;
   }
 
+  // call connect thay etle 1 second no live timer chalu kare che
   function startCallTimer() {
     if (callTimerInterval) return;
     callSeconds = 0;
@@ -3270,6 +3347,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }, 1000);
   }
 
+  // call bandh thay tyare duration timer stop kari 00:00 reset kare che
   function stopCallTimer() {
     clearInterval(callTimerInterval);
     callTimerInterval = null;
@@ -3277,6 +3355,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (callDurationTimer) callDurationTimer.textContent = "00:00";
   }
 
+  // call kape ke fail thay tyare camera/mic, peer connection ane call dialogs bandh kare che
   function cleanupCallState() {
     stopCallTimer();
 
@@ -3318,6 +3397,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeCallDialog && activeCallDialog.open) activeCallDialog.close();
   }
 
+  // voice ke video call mate active call screen ane peer nu naam batave che
   function showActiveCallUI(peerUsername, peerId, callType, statusLabel) {
     currentCallType = callType;
     const isVideo = callType === "video";
@@ -3336,6 +3416,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeCallDialog && !activeCallDialog.open) activeCallDialog.showModal();
   }
 
+  // remoteDescription set thay pehla aavela ICE network candidates queue mathi add kare che
   async function flushPendingIceCandidates() {
     if (!peerConnection || !peerConnection.remoteDescription) return;
     while (pendingIceCandidates.length > 0) {
@@ -3348,6 +3429,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // 1-to-1 voice/video call connect karva mate WebRTC peer connection banavyu che
   function createPeerConnection(targetUserId) {
     const pc = new RTCPeerConnection(RTC_CONFIG);
 
@@ -3424,6 +3506,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return pc;
   }
 
+  // caller side thi mic/camera laine WebRTC offer banavi samne vala ne call kare che
   async function startOutgoingCall(callType) {
     if (!currentUser || activeChatType !== "private" || !activeChat) return;
     if (peerConnection || pendingIncomingCall) {
@@ -3483,6 +3566,7 @@ document.addEventListener("DOMContentLoaded", () => {
     videoCallBtn.addEventListener("click", () => startOutgoingCall("video"));
   }
 
+  // samne valo Accept dabave tyare local stream laine WebRTC answer caller ne mokle che
   if (acceptCallBtn) {
     acceptCallBtn.addEventListener("click", async () => {
       if (!pendingIncomingCall) return;
@@ -3569,6 +3653,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // End Call dabavta samne vala ne call:end mokli potano call cleanup kare che
   function handleEndCallClick() {
     if (callPeerUserId && socket.connected) {
       socket.emit("call:end", { toUserId: callPeerUserId });
@@ -3586,6 +3671,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // koi call kare tyare ring popup batave che ke pela thi call chalu hoy to busy mokle che
   socket.on("call:incoming", (data) => {
     if (!data || !data.fromUserId || !data.offer) return;
     if (peerConnection || pendingIncomingCall) {
@@ -3605,6 +3691,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (incomingCallDialog && !incomingCallDialog.open) incomingCallDialog.showModal();
   });
 
+  // samne valo call upade tyare enu WebRTC answer set kari connection jode che
   socket.on("call:answered", async (data) => {
     if (!peerConnection || !data || !data.answer) return;
     try {
@@ -3618,6 +3705,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // samne thi aavela WebRTC ICE candidates peer connection ma add kare che
   socket.on("call:ice_candidate", async (data) => {
     if (!data || !data.candidate) return;
     if (peerConnection && peerConnection.remoteDescription) {
@@ -3631,6 +3719,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // peer offline, decline, busy, end ke bija tab par answer thay to call bandh kari notice batave che
   socket.on("call:user_offline", () => {
     showNotice("User is currently offline.", "info");
     cleanupCallState();
