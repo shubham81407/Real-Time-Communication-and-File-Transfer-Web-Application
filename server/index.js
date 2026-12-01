@@ -11,12 +11,14 @@ if (!jwtSecret || jwtSecret.length < 32) {
 
 const express = require('express');
 const http = require('http');
+const os = require('os');
+const zlib = require('zlib');
 const { Server } = require('socket.io');
 const path = require('path');
 const cookieParser = require('cookie-parser');
 
 // db.js se database helpers import karna
-const { db, run, get, all } = require('./db');
+const { db, run, get, all, dbReady } = require('./db');
 const authRoutes = require('./routes/auth');
 const {
   authenticateToken,
@@ -25,13 +27,20 @@ const {
 } = require('./middleware/auth');
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+server.requestTimeout = 60000;
 
 // Socket.IO server initialize karna
 const io = new Server(server, {
-  cors: { origin: "*" },
-  pingTimeout: 20000,
-  pingInterval: 10000,
+  cors: { origin: true, credentials: true },
+  pingTimeout: 25000,
+  pingInterval: 15000,
+  connectTimeout: 30000,
+  perMessageDeflate: false,
+  httpCompression: false,
   maxHttpBufferSize: 1e7,
 });
 
@@ -48,22 +57,23 @@ if (!fs.existsSync(uploadDir)) {
 }
 
 const allowedFileTypes = {
-  '.csv': ['text/csv', 'application/vnd.ms-excel'],
+  '.aac': ['audio/aac', 'audio/x-aac', 'audio/mp4'],
+  '.csv': ['text/csv', 'application/vnd.ms-excel', 'text/plain'],
   '.doc': ['application/msword'],
   '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
   '.gif': ['image/gif'],
-  '.jpeg': ['image/jpeg'],
-  '.jpg': ['image/jpeg'],
-  '.m4a': ['audio/mp4', 'audio/x-m4a'],
-  '.mp3': ['audio/mpeg', 'audio/mp3'],
+  '.jpeg': ['image/jpeg', 'image/pjpeg'],
+  '.jpg': ['image/jpeg', 'image/pjpeg'],
+  '.m4a': ['audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/mpeg'],
+  '.mp3': ['audio/mpeg', 'audio/mp3', 'audio/x-mpeg'],
   '.mp4': ['audio/mp4', 'video/mp4'],
-  '.ogg': ['audio/ogg', 'application/ogg'],
+  '.ogg': ['audio/ogg', 'application/ogg', 'video/ogg'],
   '.pdf': ['application/pdf'],
   '.png': ['image/png'],
   '.ppt': ['application/vnd.ms-powerpoint'],
   '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
   '.txt': ['text/plain'],
-  '.wav': ['audio/wav', 'audio/wave', 'audio/x-wav'],
+  '.wav': ['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave'],
   '.webm': ['audio/webm', 'video/webm'],
   '.webp': ['image/webp'],
   '.xls': ['application/vnd.ms-excel'],
@@ -120,6 +130,11 @@ async function hasValidFileSignature(file) {
     return (bytesRead >= 3 && header.toString('ascii', 0, 3) === 'ID3') ||
            (bytesRead >= 2 && header[0] === 0xff && (header[1] & 0xe0) === 0xe0);
   }
+  if (extension === '.aac') {
+    return (bytesRead >= 2 && header[0] === 0xff && (header[1] & 0xf0) === 0xf0) ||
+           (bytesRead >= 3 && header.toString('ascii', 0, 3) === 'ID3') ||
+           (bytesRead >= 8 && header.toString('ascii', 4, 8) === 'ftyp');
+  }
   if (extension === '.pdf') return header.toString('ascii', 0, 5) === '%PDF-';
   if (['.doc', '.ppt', '.xls'].includes(extension)) {
     return header.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'));
@@ -135,16 +150,111 @@ async function hasValidFileSignature(file) {
   return false;
 }
 
+// Lightweight gzip compression for text/JSON/JS/CSS over mobile hotspot & localtunnel
+function shouldCompressContentType(contentType) {
+  if (!contentType) return false;
+  const ct = String(contentType).toLowerCase();
+  return ct.includes('text/') || ct.includes('application/javascript') || ct.includes('application/json');
+}
+
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (
+    req.method === 'HEAD' ||
+    !acceptEncoding.includes('gzip') ||
+    req.path.startsWith('/uploads') ||
+    req.path.startsWith('/socket.io') ||
+    req.headers.range
+  ) {
+    return next();
+  }
+
+  let gzipStream = null;
+  let compressionDecided = false;
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+
+  function initCompressionIfNeeded(firstChunkLength) {
+    if (compressionDecided) return;
+    compressionDecided = true;
+
+    const status = res.statusCode;
+    if (status === 204 || status === 304 || res.getHeader('Content-Encoding')) {
+      return;
+    }
+
+    const contentType = res.getHeader('Content-Type');
+    const contentLength = Number(res.getHeader('Content-Length'));
+    const estimatedLen = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : firstChunkLength;
+    if (!shouldCompressContentType(contentType) || estimatedLen < 1024) {
+      return;
+    }
+
+    res.removeHeader('Content-Length');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+
+    gzipStream = zlib.createGzip({ level: 6 });
+    gzipStream.on('data', (compressedChunk) => origWrite(compressedChunk));
+    gzipStream.on('drain', () => res.emit('drain'));
+    gzipStream.on('end', () => origEnd());
+    gzipStream.on('error', () => {
+      if (!res.writableEnded) origEnd();
+    });
+    res.on('close', () => {
+      if (gzipStream && !gzipStream.destroyed) gzipStream.destroy();
+    });
+  }
+
+  res.write = function (chunk, encoding, callback) {
+    const chunkLen = chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined) : 0;
+    initCompressionIfNeeded(chunkLen);
+    if (gzipStream) {
+      return gzipStream.write(chunk, encoding, callback);
+    }
+    return origWrite(chunk, encoding, callback);
+  };
+
+  res.end = function (chunk, encoding, callback) {
+    const chunkLen = chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined) : 0;
+    initCompressionIfNeeded(chunkLen);
+    if (gzipStream) {
+      if (typeof chunk === 'function') {
+        callback = chunk;
+        chunk = null;
+      } else if (typeof encoding === 'function') {
+        callback = encoding;
+        encoding = undefined;
+      }
+      if (typeof callback === 'function') {
+        gzipStream.once('end', callback);
+      }
+      return gzipStream.end(chunk, encoding);
+    }
+    return origEnd(chunk, encoding, callback);
+  };
+
+  return next();
+});
+
 // Body parser: JSON data handle karne ke liye
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 
 app.use('/uploads', authenticateToken, express.static(uploadDir, {
-  setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
+  maxAge: '1h',
+  setHeaders: (res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600, immutable');
+  },
 }));
 
 // Client folder static serve karna
-app.use(express.static(path.join(__dirname, '../client')));
+app.use(express.static(path.join(__dirname, '../client'), {
+  etag: true,
+  lastModified: true,
+  maxAge: 0,
+}));
 
 // Auth routes (/api/auth/register, /api/auth/login, /api/auth/logout)
 app.use('/api/auth', authRoutes);
@@ -341,6 +451,7 @@ app.post('/api/users/public-key', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Public key must be a valid EC JWK.' });
     }
     await run('UPDATE users SET public_key = ? WHERE id = ?', [keyStr, currentUserId]);
+    io.emit('user_public_key_updated', { userId: currentUserId });
     res.json({ message: 'Public key saved', userId: currentUserId });
   } catch (err) {
     console.error('[E2EE Error] Save public key failed:', err.message);
@@ -380,12 +491,15 @@ app.get('/api/messages/:userId1/:userId2', authenticateToken, async (req, res) =
   } else {
     return res.status(403).json({ error: 'You can only view your own conversations.' });
   }
+  if (!Number.isSafeInteger(otherUserId) || otherUserId < 1) {
+    return res.status(400).json({ error: 'Invalid user ID.' });
+  }
   
   const query = `
     SELECT * FROM messages 
     WHERE (sender_id = ? AND receiver_id = ?) 
        OR (sender_id = ? AND receiver_id = ?)
-    ORDER BY created_at ASC
+    ORDER BY created_at ASC, id ASC
   `;
 
   try {
@@ -417,6 +531,8 @@ app.delete('/api/messages/:userId/:otherUserId', authenticateToken, async (req, 
           OR (sender_id = ? AND receiver_id = ?)`,
       [authenticatedUserId, otherUserId, otherUserId, authenticatedUserId]
     );
+    emitToUser(authenticatedUserId, 'chat_cleared', { peerUserId: otherUserId });
+    emitToUser(otherUserId, 'chat_cleared', { peerUserId: authenticatedUserId });
     res.json({ message: 'Chat cleared', deletedCount: result.changes });
   } catch (err) {
     console.error('[API Error] Clear chat failed:', err.message);
@@ -436,21 +552,39 @@ app.post('/api/groups', authenticateToken, async (req, res) => {
   try {
     const groupResult = await run('INSERT INTO groups (name, created_by) VALUES (?, ?)', [groupName, createdBy]);
     const groupId = groupResult.lastID;
+    const createdAt = new Date().toISOString();
 
     // Creator ko group member banana
     await run('INSERT INTO group_members (group_id, user_id) VALUES (?, ?)', [groupId, createdBy]);
+    joinUserSocketsToGroup(createdBy, groupId);
 
+    const addedMembers = [];
     // Baaki selected members ko add karna
     if (Array.isArray(member_ids)) {
       for (const mId of member_ids) {
         const memberId = Number(mId);
         if (!Number.isSafeInteger(memberId) || memberId < 1 || memberId === Number(createdBy)) continue;
         const member = await get('SELECT id FROM users WHERE id = ?', [memberId]);
-        if (member) await run('INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)', [groupId, memberId]);
+        if (member) {
+          const ins = await run('INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)', [groupId, memberId]);
+          if (ins.changes > 0) addedMembers.push(memberId);
+        }
       }
     }
 
-    res.status(201).json({ message: 'Group created', groupId, name: groupName });
+    const groupPayload = {
+      id: groupId,
+      name: groupName,
+      created_by: Number(createdBy),
+      created_at: createdAt,
+      last_message_time: null,
+    };
+    addedMembers.forEach((memberId) => {
+      joinUserSocketsToGroup(memberId, groupId);
+      emitToUser(memberId, 'group_added', { group: groupPayload });
+    });
+
+    res.status(201).json({ message: 'Group created', groupId, name: groupName, group: groupPayload });
   } catch (err) {
     console.error('[Group Error]:', err.message);
     res.status(500).json({ error: 'Group creation failed' });
@@ -484,11 +618,16 @@ app.post('/api/groups', authenticateToken, async (req, res) => {
 }); 
 
 app.use((err, req, res, next) => {
-  if (err && (err.code === 'LIMIT_FILE_SIZE' || err.code === 'LIMIT_UNEXPECTED_FILE_TYPE')) {
+  if (!err) return next();
+  if (err instanceof multer.MulterError || err.code === 'LIMIT_UNEXPECTED_FILE_TYPE') {
     const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
-    return res.status(status).json({ error: err.message });
+    return res.status(status).json({ error: err.message || 'File upload failed.' });
   }
-  return next(err);
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({ error: 'Invalid JSON request body.' });
+  }
+  console.error('[Express Error]:', err.message);
+  return res.status(500).json({ error: 'Internal server error.' });
 });
 
 
@@ -519,7 +658,10 @@ app.get('/api/users/:userId/groups', authenticateToken, async (req, res) => {
 
 // 5. Group chat history fetch karna
 app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => {
-  const { groupId } = req.params;
+  const groupId = Number(req.params.groupId);
+  if (!Number.isSafeInteger(groupId) || groupId < 1) {
+    return res.status(400).json({ error: 'Invalid group ID.' });
+  }
   try {
     const membership = await get(
       'SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?',
@@ -534,7 +676,7 @@ app.get('/api/groups/:groupId/messages', authenticateToken, async (req, res) => 
       FROM group_messages gm
       JOIN users u ON gm.sender_id = u.id
       WHERE gm.group_id = ?
-      ORDER BY gm.created_at ASC
+      ORDER BY gm.created_at ASC, gm.id ASC
     `;
     const messages = await all(query, [groupId]);
     res.json(messages || []);
@@ -605,6 +747,7 @@ app.post('/api/groups/:groupId/members', authenticateToken, async (req, res) => 
     }
 
     await run('INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)', [groupId, targetUserId]);
+    joinUserSocketsToGroup(targetUserId, groupId);
 
     const lastMsg = await get(
       'SELECT MAX(created_at) AS last_message_time FROM group_messages WHERE group_id = ?',
@@ -675,7 +818,10 @@ app.delete('/api/groups/:groupId/members/:userId', authenticateToken, async (req
   }
 });
 
-// 7. Translation API (English, Hindi, Gujarati)
+// 7. Translation API (English, Hindi, Gujarati) with lightweight in-memory cache
+const translationCache = new Map();
+const MAX_TRANSLATION_CACHE = 200;
+
 app.post('/api/translate', authenticateToken, async (req, res) => {
   const { text, targetLang } = req.body || {};
   const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -688,12 +834,17 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'Unsupported target language. Use en, hi, or gu.' });
   }
 
+  const cacheKey = `${targetLang}:${cleanText}`;
+  if (translationCache.has(cacheKey)) {
+    return res.json({ translatedText: translationCache.get(cacheKey), targetLang, cached: true });
+  }
+
   try {
     let translatedText = '';
 
     // Primary: clients5.google.com (avoids gtx 429 rate limits)
     const primaryController = new AbortController();
-    const primaryTimer = setTimeout(() => primaryController.abort(), 5000);
+    const primaryTimer = setTimeout(() => primaryController.abort(), 3500);
     try {
       const primaryUrl = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(cleanText)}`;
       const primaryRes = await fetch(primaryUrl, { signal: primaryController.signal });
@@ -718,7 +869,7 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
     // Fallback: translate.googleapis.com
     if (!translatedText) {
       const fallbackController = new AbortController();
-      const fallbackTimer = setTimeout(() => fallbackController.abort(), 5000);
+      const fallbackTimer = setTimeout(() => fallbackController.abort(), 3500);
       try {
         const fallbackUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanText)}`;
         const fallbackRes = await fetch(fallbackUrl, { signal: fallbackController.signal });
@@ -737,6 +888,12 @@ app.post('/api/translate', authenticateToken, async (req, res) => {
     if (!translatedText) {
       throw new Error('Empty translation response.');
     }
+
+    if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+      const oldestKey = translationCache.keys().next().value;
+      translationCache.delete(oldestKey);
+    }
+    translationCache.set(cacheKey, translatedText);
 
     res.json({ translatedText, targetLang });
   } catch (err) {
@@ -771,6 +928,21 @@ function emitToUser(userId, eventName, payload) {
   const userSockets = onlineUsers.get(Number(userId));
   if (userSockets && userSockets.size) {
     io.to(Array.from(userSockets)).emit(eventName, payload);
+  }
+}
+
+function joinUserSocketsToGroup(userId, groupId) {
+  const userSockets = onlineUsers.get(Number(userId));
+  if (!userSockets) return;
+  for (const sid of userSockets) {
+    const s = io.sockets.sockets.get(sid);
+    if (s) s.join(`group_${groupId}`);
+  }
+}
+
+function sendAck(ack, payload) {
+  if (typeof ack === 'function') {
+    ack(payload);
   }
 }
 
@@ -815,7 +987,7 @@ async function markPendingMessagesDelivered(userId) {
   }
 }
 
-function registerSocket(socket) {
+async function registerSocket(socket) {
   const userId = Number(socket.data.user.id);
   let userSockets = onlineUsers.get(userId);
   const wasOffline = !userSockets;
@@ -824,6 +996,16 @@ function registerSocket(socket) {
     onlineUsers.set(userId, userSockets);
   }
   userSockets.add(socket.id);
+
+  // Auto-join all group rooms this user belongs to so group messages arrive immediately
+  try {
+    const groups = await all('SELECT group_id FROM group_members WHERE user_id = ?', [userId]);
+    for (const row of groups) {
+      socket.join(`group_${row.group_id}`);
+    }
+  } catch (err) {
+    console.error('[Socket Error] Auto-join groups failed:', err.message);
+  }
 
   if (wasOffline) {
     console.log(`[Socket] User ${userId} Online hai`);
@@ -852,8 +1034,8 @@ io.on('connection', (socket) => {
     if (await verifySocketSession(socket)) registerSocket(socket);
   });
 
-  socket.on('send_private_message', async (payload) => {
-    if (!(await verifySocketSession(socket))) return;
+  socket.on('send_private_message', async (payload, ack) => {
+    if (!(await verifySocketSession(socket))) return sendAck(ack, { ok: false, error: 'Session expired.' });
     const data = payload && typeof payload === 'object' ? payload : {};
     const senderId = Number(socket.data.user.id);
     const receiverId = Number(data.receiver_id);
@@ -866,12 +1048,18 @@ io.on('connection', (socket) => {
       : null;
 
     if (!Number.isSafeInteger(receiverId) || receiverId < 1 || !message || message.length > 10000) {
-      return socket.emit('message_error', { error: 'Invalid message or recipient.' });
+      const errMsg = 'Invalid message or recipient.';
+      socket.emit('message_error', { error: errMsg });
+      return sendAck(ack, { ok: false, error: errMsg });
     }
 
     try {
       const receiver = await get('SELECT id FROM users WHERE id = ?', [receiverId]);
-      if (!receiver) return socket.emit('message_error', { error: 'Recipient not found.' });
+      if (!receiver) {
+        const errMsg = 'Recipient not found.';
+        socket.emit('message_error', { error: errMsg });
+        return sendAck(ack, { ok: false, error: errMsg });
+      }
 
       const recipientSockets = onlineUsers.get(receiverId);
       const isRecipientOnline = Boolean(recipientSockets && recipientSockets.size);
@@ -904,9 +1092,12 @@ io.on('connection', (socket) => {
         io.to(Array.from(recipientSockets)).emit('receive_private_message', savedMessage);
       }
       socket.emit('message_sent_confirm', savedMessage);
+      sendAck(ack, { ok: true, message: savedMessage });
     } catch (err) {
       console.error('[Socket Error] Message save failed:', err.message);
-      socket.emit('message_error', { error: 'Message could not be sent.' });
+      const errMsg = 'Message could not be sent.';
+      socket.emit('message_error', { error: errMsg });
+      sendAck(ack, { ok: false, error: errMsg });
     }
   });
 
@@ -1076,8 +1267,8 @@ io.on('connection', (socket) => {
     await socket.leave(`group_${groupId}`);
   });
 
-  socket.on('send_group_message', async (payload) => {
-    if (!(await verifySocketSession(socket))) return;
+  socket.on('send_group_message', async (payload, ack) => {
+    if (!(await verifySocketSession(socket))) return sendAck(ack, { ok: false, error: 'Session expired.' });
     const data = payload && typeof payload === 'object' ? payload : {};
     const groupId = Number(data.group_id);
     const senderId = Number(socket.data.user.id);
@@ -1085,8 +1276,10 @@ io.on('connection', (socket) => {
     const transcript = typeof data.transcript === 'string' && data.transcript.trim()
       ? data.transcript.trim().slice(0, 5000)
       : null;
-    if (!Number.isSafeInteger(groupId) || groupId < 1 || !message || message.length > 5000) {
-      return socket.emit('message_error', { error: 'Invalid group message.' });
+    if (!Number.isSafeInteger(groupId) || groupId < 1 || !message || message.length > 10000) {
+      const errMsg = 'Invalid group message.';
+      socket.emit('message_error', { error: errMsg });
+      return sendAck(ack, { ok: false, error: errMsg });
     }
 
     try {
@@ -1095,7 +1288,9 @@ io.on('connection', (socket) => {
         [groupId, senderId]
       );
       if (!membership) {
-        return socket.emit('group_error', { error: 'You are not a member of this group.' });
+        const errMsg = 'You are not a member of this group.';
+        socket.emit('group_error', { error: errMsg });
+        return sendAck(ack, { ok: false, error: errMsg });
       }
 
       await socket.join(`group_${groupId}`);
@@ -1126,9 +1321,65 @@ io.on('connection', (socket) => {
         created_at: new Date().toISOString(),
       };
       io.to(`group_${groupId}`).emit('receive_group_message', savedGroupMessage);
+      sendAck(ack, { ok: true, message: savedGroupMessage });
     } catch (err) {
       console.error('[Group Socket Error] Message save failed:', err.message);
-      socket.emit('message_error', { error: 'Group message could not be sent.' });
+      const errMsg = 'Group message could not be sent.';
+      socket.emit('message_error', { error: errMsg });
+      sendAck(ack, { ok: false, error: errMsg });
+    }
+  });
+
+  // Lightweight typing indicator relay (no DB access)
+  socket.on('typing_start', (payload) => {
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const fromUsername = socket.data.user.username;
+    if (data.chat_type === 'group') {
+      const groupId = Number(data.group_id);
+      if (!Number.isSafeInteger(groupId) || groupId < 1 || !socket.rooms.has(`group_${groupId}`)) return;
+      socket.to(`group_${groupId}`).emit('typing_status', {
+        chat_type: 'group',
+        group_id: groupId,
+        user_id: fromUserId,
+        username: fromUsername,
+        is_typing: true,
+      });
+    } else {
+      const receiverId = Number(data.receiver_id);
+      if (!Number.isSafeInteger(receiverId) || receiverId < 1) return;
+      emitToUser(receiverId, 'typing_status', {
+        chat_type: 'private',
+        user_id: fromUserId,
+        username: fromUsername,
+        is_typing: true,
+      });
+    }
+  });
+
+  socket.on('typing_stop', (payload) => {
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fromUserId = Number(socket.data.user.id);
+    const fromUsername = socket.data.user.username;
+    if (data.chat_type === 'group') {
+      const groupId = Number(data.group_id);
+      if (!Number.isSafeInteger(groupId) || groupId < 1 || !socket.rooms.has(`group_${groupId}`)) return;
+      socket.to(`group_${groupId}`).emit('typing_status', {
+        chat_type: 'group',
+        group_id: groupId,
+        user_id: fromUserId,
+        username: fromUsername,
+        is_typing: false,
+      });
+    } else {
+      const receiverId = Number(data.receiver_id);
+      if (!Number.isSafeInteger(receiverId) || receiverId < 1) return;
+      emitToUser(receiverId, 'typing_status', {
+        chat_type: 'private',
+        user_id: fromUserId,
+        username: fromUsername,
+        is_typing: false,
+      });
     }
   });
 
@@ -1199,6 +1450,14 @@ io.on('connection', (socket) => {
       fromUserId,
       answer: data.answer,
     });
+    const mySockets = onlineUsers.get(fromUserId);
+    if (mySockets) {
+      for (const sid of mySockets) {
+        if (sid !== socket.id) {
+          io.to(sid).emit('call:answered_elsewhere', { fromUserId: toUserId });
+        }
+      }
+    }
   });
 
   socket.on('call:ice_candidate', async (payload) => {
@@ -1283,9 +1542,27 @@ io.on('connection', (socket) => {
 
 
 
-// Server Listen
-server.listen(PORT, () => {
-  console.log(`=================================`);
-  console.log(`Server running at http://localhost:${PORT}`);
-  console.log(`=================================`);
+process.on('unhandledRejection', (reason) => {
+  console.error('[Unhandled Rejection]:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Uncaught Exception]:', err);
+});
+
+// Server Listen (wait for SQLite initialization to finish first)
+dbReady.then(() => {
+  server.listen(PORT, () => {
+    console.log(`=================================`);
+    console.log(`Server running at http://localhost:${PORT}`);
+    const nets = os.networkInterfaces();
+    for (const iface of Object.values(nets)) {
+      for (const addr of iface || []) {
+        if (addr.family === 'IPv4' && !addr.internal) {
+          console.log(`LAN / Hotspot URL: http://${addr.address}:${PORT}`);
+        }
+      }
+    }
+    console.log(`=================================`);
+  });
 });

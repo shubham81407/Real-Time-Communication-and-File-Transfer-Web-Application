@@ -15,7 +15,7 @@ const bcrypt = require("bcryptjs");
 
 // db.js se wo helper functions jo humne banaye the.
 const { get, run } = require("../db");
-const { authenticateToken, verifyTokenString } = require("../middleware/auth");
+const { authenticateToken, verifyTokenString, invalidateUserAuthCache } = require("../middleware/auth");
 
 // Router = chhota mini-Express app. Isme routes bana ke index.js me
 // "/api/auth" ke neeche mount kar denge. Matlab yahan "/register" likhne par
@@ -31,13 +31,18 @@ const SALT_ROUNDS = 10;
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
 // Email: "kuch@kuch.kuch" jaisa basic format (space nahi, @ aur . hona chahiye).
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const COOKIE_OPTIONS = {
-  httpOnly: true,
-  sameSite: "strict",
-  secure: process.env.NODE_ENV === "production",
-  path: "/",
-  maxAge: 24 * 60 * 60 * 1000,
-};
+function getCookieOptions(req) {
+  const isHttps = Boolean(
+    req && (req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https")
+  );
+  return {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production" ? isHttps : false,
+    path: "/",
+    maxAge: 24 * 60 * 60 * 1000,
+  };
+}
 
 // ------------------------------------------------------------
 // POST /api/auth/register
@@ -160,7 +165,7 @@ router.post("/login", async (req, res) => {
       { algorithm: "HS256", expiresIn: "24h" }
     );
 
-    res.cookie("token", sessionToken, COOKIE_OPTIONS);
+    res.cookie("token", sessionToken, getCookieOptions(req));
 
     // Login successful. 200 OK. Password hash BILKUL wapas nahi bhejna,
     // isliye sirf safe fields chun ke bhej rahe hain.
@@ -203,6 +208,7 @@ router.post("/logout", async (req, res) => {
           "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
           [verification.user.id]
         );
+        invalidateUserAuthCache(verification.user.id);
       } catch (err) {
         console.error("Logout token revocation failed:", err);
         return res.status(500).json({ error: "Could not complete logout." });
@@ -210,11 +216,12 @@ router.post("/logout", async (req, res) => {
     }
   }
 
+  const cookieOpts = getCookieOptions(req);
   res.clearCookie("token", {
-    httpOnly: COOKIE_OPTIONS.httpOnly,
-    sameSite: COOKIE_OPTIONS.sameSite,
-    secure: COOKIE_OPTIONS.secure,
-    path: COOKIE_OPTIONS.path,
+    httpOnly: cookieOpts.httpOnly,
+    sameSite: cookieOpts.sameSite,
+    secure: cookieOpts.secure,
+    path: cookieOpts.path,
   });
   return res.status(200).json({ message: "Logged out successfully." });
 });

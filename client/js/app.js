@@ -9,7 +9,21 @@
 // Ye same server (jahan se page aaya) se WebSocket connection kholta hai.
 // Ye line DOMContentLoaded ke bahar hai taaki socket poore file me sab jagah mile.
 // ------------------------------------------------------------
-const socket = io({ autoConnect: false });
+const socket = io({
+  autoConnect: false,
+  transports: ["websocket", "polling"],
+  tryAllTransports: true,
+  upgrade: true,
+  extraHeaders: {
+    "bypass-tunnel-reminder": "true",
+  },
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 1000,
+  reconnectionDelayMax: 5000,
+  randomizationFactor: 0.3,
+  timeout: 20000,
+});
 
 document.addEventListener("DOMContentLoaded", () => {
   // ----------------------------------------------------------
@@ -38,6 +52,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const e2eeBadge = document.getElementById("e2ee-badge");
   const chatAvatar = document.getElementById("chat-avatar");
   const chatStatus = document.getElementById("chat-status");
+  const typingIndicator = document.getElementById("typing-indicator");
+  const typingText = document.getElementById("typing-text");
   const backBtn = document.getElementById("back-btn");
   const clearChatBtn = document.getElementById("clear-chat-btn");
   const voiceCallBtn = document.getElementById("voice-call-btn");
@@ -90,6 +106,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const rejectCallBtn = document.getElementById("reject-call-btn");
   const activeCallDialog = document.getElementById("active-call-dialog");
   const callVideoStage = document.getElementById("call-video-stage");
+  const remoteAudio = document.getElementById("remoteAudio");
   const remoteVideo = document.getElementById("remoteVideo");
   const localVideo = document.getElementById("localVideo");
   const callVoiceStage = document.getElementById("call-voice-stage");
@@ -115,6 +132,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const STORAGE_KEY = "chatUser"; // localStorage ki key
   const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
   const AVATAR_COLORS = ["avatar-blue", "avatar-pink", "avatar-green", "avatar-orange", "avatar-purple"];
+  const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
   let currentUser = null; // logged-in user: { id, username, email, ... }
   let activeChat = null; // jis user se abhi chat khuli hai: { id, username }
@@ -124,11 +142,18 @@ document.addEventListener("DOMContentLoaded", () => {
   let allUsers = []; // /api/users se aaye baaki saare users
   let onlineUserIds = []; // server ne jo online users ki id list bheji
   const lastMessages = {}; // { userId: { text, time } } sidebar preview ke liye
+  const lastGroupMessages = {}; // { groupId: { text, time } } group preview ke liye
   const unreadCounts = {}; // { userId: number } jin chats ke messages abhi padhe nahi
+  const groupUnreadCounts = {}; // { groupId: number } unread group counts
   let noticeTimer = null;
+  let hasConnectedOnce = false;
+  let typingHideTimer = null;
+  let lastTypingEmitAt = 0;
+  let isCurrentlyTyping = false;
 
   // Stage 6: E2EE state
   let myE2eePrivateKey = null;
+  let e2eeInitPromise = Promise.resolve();
   const peerSharedKeys = new Map(); // peerUserId -> CryptoKey (AES-GCM 256)
   const peerE2eeReady = new Map(); // peerUserId -> boolean
   const decryptedMessageCache = new Map(); // messageId -> decrypted plaintext
@@ -264,6 +289,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function getOrDeriveSharedKey(peerUserId, forceRefresh = false) {
     const peerId = Number(peerUserId);
+    try {
+      await e2eeInitPromise;
+    } catch (e) {
+      // Ignore init error; checked below
+    }
     if (!peerId || !myE2eePrivateKey || !isWebCryptoAvailable()) {
       peerE2eeReady.set(peerId, false);
       return null;
@@ -333,19 +363,38 @@ document.addEventListener("DOMContentLoaded", () => {
     if (cacheKey && decryptedMessageCache.has(cacheKey)) {
       return decryptedMessageCache.get(cacheKey);
     }
-    try {
-      const sharedKey = await getOrDeriveSharedKey(peerUserId);
-      if (!sharedKey) throw new Error("Missing shared key");
-      const ivBytes = base64ToUint8Array(msg.iv);
-      const cipherBytes = base64ToUint8Array(msg.message);
+    const ivBytes = base64ToUint8Array(msg.iv);
+    const cipherBytes = base64ToUint8Array(msg.message);
+
+    const tryDecryptWithKey = async (forceRefresh) => {
+      const sharedKey = await getOrDeriveSharedKey(peerUserId, forceRefresh);
+      if (!sharedKey) return null;
       const plainBuffer = await window.crypto.subtle.decrypt(
         { name: "AES-GCM", iv: ivBytes },
         sharedKey,
         cipherBytes
       );
-      const plaintext = new TextDecoder().decode(plainBuffer);
-      if (cacheKey) decryptedMessageCache.set(cacheKey, plaintext);
-      return plaintext;
+      return new TextDecoder().decode(plainBuffer);
+    };
+
+    try {
+      const hadCachedKey = peerSharedKeys.has(Number(peerUserId));
+      try {
+        const plaintext = await tryDecryptWithKey(false);
+        if (plaintext !== null) {
+          if (cacheKey) decryptedMessageCache.set(cacheKey, plaintext);
+          return plaintext;
+        }
+      } catch (firstErr) {
+        if (hadCachedKey) {
+          const refreshedPlaintext = await tryDecryptWithKey(true);
+          if (refreshedPlaintext !== null) {
+            if (cacheKey) decryptedMessageCache.set(cacheKey, refreshedPlaintext);
+            return refreshedPlaintext;
+          }
+        }
+      }
+      return "🔒 Encrypted message (from a previous session)";
     } catch (err) {
       return "🔒 Encrypted message (from a previous session)";
     }
@@ -386,40 +435,87 @@ document.addEventListener("DOMContentLoaded", () => {
     clearAuthMessages();
   }
 
-  // JSON POST request bhejne wala helper. Hamesha { ok, status, data } return karta hai.
-  async function apiPost(url, body) {
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify(body),
-      });
-      let data = {};
+  // Tunnel-safe HTTP request helpers with AbortController timeout + transient 502-504 retry
+  async function apiRequest(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    const timeoutMs = Number(options.timeoutMs) || 15000;
+    const maxAttempts = method === "GET" && options.retry !== false ? 2 : 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        data = await response.json();
-      } catch (parseError) {
-        data = {};
+        const headers = Object.assign(
+          { "bypass-tunnel-reminder": "true" },
+          options.headers || {}
+        );
+        const response = await fetch(url, {
+          method,
+          headers,
+          credentials: "same-origin",
+          body: options.body,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        const isTransientGatewayError = response.status >= 502 && response.status <= 504;
+        if (isTransientGatewayError && attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+
+        let data = {};
+        try {
+          data = await response.json();
+        } catch (parseError) {
+          data = isTransientGatewayError
+            ? { error: "Tunnel or server temporarily unavailable. Please try again." }
+            : {};
+        }
+        return { ok: response.ok, status: response.status, data };
+      } catch (networkError) {
+        clearTimeout(timer);
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        const isTimeout = networkError && networkError.name === "AbortError";
+        return {
+          ok: false,
+          status: 0,
+          data: {
+            error: isTimeout
+              ? "Request timed out over the connection. Please try again."
+              : "Cannot reach the server. Is it running?",
+          },
+        };
       }
-      return { ok: response.ok, status: response.status, data: data };
-    } catch (networkError) {
-      return { ok: false, status: 0, data: { error: "Cannot reach the server. Is it running?" } };
     }
   }
 
-  async function apiGet(url) {
-    try {
-      const response = await fetch(url, { credentials: "same-origin" });
-      let data = {};
-      try {
-        data = await response.json();
-      } catch (parseError) {
-        data = {};
-      }
-      return { ok: response.ok, status: response.status, data: data };
-    } catch (networkError) {
-      return { ok: false, status: 0, data: { error: "Cannot reach the server. Is it running?" } };
-    }
+  function apiPost(url, body, timeoutMs = 15000) {
+    return apiRequest(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      timeoutMs,
+    });
+  }
+
+  function apiGet(url, timeoutMs = 15000) {
+    return apiRequest(url, { method: "GET", timeoutMs });
+  }
+
+  function apiDelete(url, timeoutMs = 15000) {
+    return apiRequest(url, { method: "DELETE", timeoutMs });
+  }
+
+  function apiUpload(url, formData, timeoutMs = 60000) {
+    return apiRequest(url, {
+      method: "POST",
+      body: formData,
+      timeoutMs,
+    });
   }
 
   // ----------------------------------------------------------
@@ -492,7 +588,9 @@ document.addEventListener("DOMContentLoaded", () => {
   function createAttachmentElement(attachment) {
     const fileName = attachment.fileName.replace(/[\\/\0]/g, "_");
     const fileType = (attachment.fileType || "").toLowerCase();
-    const isAudio = /\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || fileType.startsWith("audio/");
+    const isAudio = /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(attachment.url) ||
+                    /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(fileName) ||
+                    fileType.startsWith("audio/");
     const isImage = /\.(png|jpe?g|gif|webp)$/i.test(attachment.url) || fileType.startsWith("image/");
 
     if (isAudio) {
@@ -547,7 +645,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const attachment = parseAttachment(msgOrText);
     if (attachment) {
       const ft = (attachment.fileType || "").toLowerCase();
-      if (/\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || ft.startsWith("audio/")) {
+      if (/\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(attachment.url) ||
+          /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(attachment.fileName || "") ||
+          ft.startsWith("audio/")) {
         return "🎤 Voice note";
       }
       if (/\.(png|jpe?g|gif|webp)$/i.test(attachment.url) || ft.startsWith("image/")) {
@@ -749,19 +849,147 @@ document.addEventListener("DOMContentLoaded", () => {
     const attachment = parseAttachment(messageText);
     if (!attachment) return false;
     const ft = (attachment.fileType || "").toLowerCase();
-    return /\.(webm|ogg|mp3|wav|m4a|mp4)$/i.test(attachment.url) || ft.startsWith("audio/");
+    return /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(attachment.url) ||
+           /\.(webm|ogg|mp3|wav|m4a|mp4|aac)$/i.test(attachment.fileName || "") ||
+           ft.startsWith("audio/");
   }
 
-  function speakTranslation(text, targetLang) {
-    if (!("speechSynthesis" in window) || !text) {
+  let cachedSpeechVoices = [];
+  let activeSpeechUtterance = null;
+  let activeSpeechButton = null;
+  let speechDelayTimer = null;
+  let speechKeepAliveTimer = null;
+
+  function loadSpeechVoices() {
+    if (!("speechSynthesis" in window)) return [];
+    const voices = window.speechSynthesis.getVoices();
+    if (Array.isArray(voices) && voices.length > 0) {
+      cachedSpeechVoices = voices;
+    }
+    return cachedSpeechVoices;
+  }
+
+  if ("speechSynthesis" in window) {
+    loadSpeechVoices();
+    if (typeof window.speechSynthesis.addEventListener === "function") {
+      window.speechSynthesis.addEventListener("voiceschanged", loadSpeechVoices);
+    } else {
+      window.speechSynthesis.onvoiceschanged = loadSpeechVoices;
+    }
+  }
+
+  function pickSpeechVoice(voices, locale) {
+    if (!Array.isArray(voices) || voices.length === 0) return null;
+    const normalizedTarget = String(locale || "en-US").replace(/_/g, "-").toLowerCase();
+    const baseLang = normalizedTarget.split("-")[0];
+
+    const exact = voices.find((v) => String(v.lang || "").replace(/_/g, "-").toLowerCase() === normalizedTarget);
+    if (exact) return exact;
+
+    const prefixMatches = voices.filter((v) => {
+      const voiceLang = String(v.lang || "").replace(/_/g, "-").toLowerCase();
+      return voiceLang === baseLang || voiceLang.startsWith(`${baseLang}-`);
+    });
+    if (prefixMatches.length === 0) return null;
+
+    return prefixMatches.find((v) => v.localService) || prefixMatches[0];
+  }
+
+  function resetActiveSpeechState() {
+    if (speechDelayTimer) {
+      clearTimeout(speechDelayTimer);
+      speechDelayTimer = null;
+    }
+    if (speechKeepAliveTimer) {
+      clearInterval(speechKeepAliveTimer);
+      speechKeepAliveTimer = null;
+    }
+    if (activeSpeechButton) {
+      activeSpeechButton.textContent = "🔊 Listen";
+      activeSpeechButton.setAttribute("aria-pressed", "false");
+      activeSpeechButton = null;
+    }
+    activeSpeechUtterance = null;
+  }
+
+  function speakTranslation(text, targetLang, triggerButton = null) {
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined" || !text) {
       showNotice("Speech playback is not supported in this browser.", "error");
       return;
     }
+
+    const isSameActiveButton = Boolean(
+      triggerButton &&
+      activeSpeechButton === triggerButton &&
+      (window.speechSynthesis.speaking || window.speechSynthesis.pending || speechDelayTimer)
+    );
+
     window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+    resetActiveSpeechState();
+
+    if (isSameActiveButton) {
+      return;
+    }
+
     const langMap = { en: "en-US", hi: "hi-IN", gu: "gu-IN" };
-    utterance.lang = langMap[targetLang] || "en-US";
-    window.speechSynthesis.speak(utterance);
+    const locale = langMap[targetLang] || "en-US";
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = locale;
+
+    activeSpeechUtterance = utterance;
+    if (triggerButton) {
+      activeSpeechButton = triggerButton;
+      triggerButton.textContent = "⏹ Stop";
+      triggerButton.setAttribute("aria-pressed", "true");
+    }
+
+    utterance.onend = () => {
+      if (activeSpeechUtterance === utterance) {
+        resetActiveSpeechState();
+      }
+    };
+
+    utterance.onerror = (event) => {
+      const code = event && event.error ? String(event.error) : "";
+      if (activeSpeechUtterance === utterance) {
+        resetActiveSpeechState();
+      }
+      if (code && code !== "canceled" && code !== "interrupted") {
+        showNotice(`Speech playback failed (${code}).`, "error");
+      }
+    };
+
+    // Short delay after cancel() avoids Chromium silently dropping the new utterance
+    // and gives getVoices() time to populate when first initialized.
+    const delayMs = loadSpeechVoices().length > 0 ? 60 : 180;
+    speechDelayTimer = setTimeout(() => {
+      speechDelayTimer = null;
+      if (activeSpeechUtterance !== utterance) return;
+      const voices = loadSpeechVoices();
+      const matchedVoice = pickSpeechVoice(voices, locale);
+      if (matchedVoice) {
+        utterance.voice = matchedVoice;
+      }
+      try {
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+        window.speechSynthesis.speak(utterance);
+        speechKeepAliveTimer = setInterval(() => {
+          if (!window.speechSynthesis.speaking) {
+            clearInterval(speechKeepAliveTimer);
+            speechKeepAliveTimer = null;
+            return;
+          }
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        }, 5000);
+      } catch (err) {
+        resetActiveSpeechState();
+        showNotice("Speech playback failed in this browser.", "error");
+      }
+    }, delayMs);
   }
 
   function createTranslationWidget({ bubble, isAudio, getSourceText }) {
@@ -813,7 +1041,7 @@ document.addEventListener("DOMContentLoaded", () => {
           box.textContent = "";
           const emptyNote = document.createElement("div");
           emptyNote.className = "translation-box-empty";
-          emptyNote.textContent = "No speech detected for translation.";
+          emptyNote.textContent = "No speech transcript was captured for this voice note";
           const actions = document.createElement("div");
           actions.className = "translation-box-actions";
           const hideBtn = document.createElement("button");
@@ -849,7 +1077,8 @@ document.addEventListener("DOMContentLoaded", () => {
             listenBtn.type = "button";
             listenBtn.className = "translation-action-link";
             listenBtn.textContent = "🔊 Listen";
-            listenBtn.addEventListener("click", () => speakTranslation(translated, code));
+            listenBtn.setAttribute("aria-pressed", "false");
+            listenBtn.addEventListener("click", () => speakTranslation(translated, code, listenBtn));
             actions.appendChild(listenBtn);
           }
 
@@ -881,6 +1110,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // msg = server ka savedMessage object ({ sender_id, receiver_id, message, created_at ... })
   // type = "sent" ya "received"
   function addMessageBubble(msg, type) {
+    if (msg.id && messageFeed.querySelector(`.message[data-message-id="${msg.id}"][data-chat-type="private"]`)) {
+      return;
+    }
     const placeholder = messageFeed.querySelector(".feed-placeholder");
     if (placeholder) placeholder.remove();
 
@@ -934,6 +1166,39 @@ document.addEventListener("DOMContentLoaded", () => {
   // Sidebar ki "last message" preview update karne ke liye data store karo.
   function setLastMessage(userId, text, createdAt) {
     lastMessages[userId] = { text: text, time: formatTime(createdAt) };
+  }
+
+  function setLastGroupMessage(groupId, text, createdAt) {
+    lastGroupMessages[groupId] = { text: text, time: formatTime(createdAt) };
+  }
+
+  function hideTypingIndicator() {
+    clearTimeout(typingHideTimer);
+    typingHideTimer = null;
+    if (typingIndicator) typingIndicator.classList.add("hidden");
+    if (chatStatus) chatStatus.classList.remove("hidden");
+  }
+
+  function showTypingIndicator(labelText = "typing") {
+    if (!typingIndicator) return;
+    if (typingText) typingText.textContent = labelText;
+    typingIndicator.classList.remove("hidden");
+    if (chatStatus) chatStatus.classList.add("hidden");
+    clearTimeout(typingHideTimer);
+    typingHideTimer = setTimeout(hideTypingIndicator, 2800);
+  }
+
+  function emitTypingStop() {
+    if (!isCurrentlyTyping || !socket.connected) {
+      isCurrentlyTyping = false;
+      return;
+    }
+    isCurrentlyTyping = false;
+    if (activeChatType === "private" && activeChat) {
+      socket.emit("typing_stop", { chat_type: "private", receiver_id: activeChat.id });
+    } else if (activeChatType === "group" && activeGroup) {
+      socket.emit("typing_stop", { chat_type: "group", group_id: activeGroup.id });
+    }
   }
 
   // Chat header ko active chat type ke hisaab se update karo.
@@ -1103,10 +1368,23 @@ document.addEventListener("DOMContentLoaded", () => {
         top.className = "conversation-top";
         const name = document.createElement("h3");
         name.textContent = group.name;
+        const timeEl = document.createElement("span");
+        timeEl.className = "conversation-time";
+        timeEl.textContent = lastGroupMessages[group.id] ? lastGroupMessages[group.id].time : "";
+        top.appendChild(name);
+        top.appendChild(timeEl);
+
         const last = document.createElement("p");
         last.className = "conversation-last";
-        last.textContent = "Tap to open group chat";
-        top.appendChild(name);
+        last.textContent = lastGroupMessages[group.id] ? lastGroupMessages[group.id].text : "Tap to open group chat";
+        const unread = groupUnreadCounts[group.id] || 0;
+        if (unread > 0) {
+          const unreadBadge = document.createElement("span");
+          unreadBadge.textContent = unread;
+          unreadBadge.className = "unread-badge";
+          last.appendChild(unreadBadge);
+        }
+
         info.appendChild(top);
         info.appendChild(last);
         li.appendChild(avatar);
@@ -1157,9 +1435,9 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadUsers() {
     if (!currentUser) return;
     try {
-      const response = await fetch(`/api/contacts/${currentUser.id}`, { credentials: "same-origin" });
-      if (!response.ok) throw new Error("Contacts load failed");
-      const data = await response.json();
+      const res = await apiGet(`/api/contacts/${currentUser.id}`);
+      if (!res.ok) throw new Error(res.data.error || "Contacts load failed");
+      const data = res.data;
 
       const users = Array.isArray(data) ? data : data.users || [];
 
@@ -1185,9 +1463,9 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadHistory(user) {
     const requestedId = user.id; // yaad rakho kis user ki history maangi thi
     try {
-      const response = await fetch("/api/messages/" + currentUser.id + "/" + user.id);
-      if (!response.ok) throw new Error("History load failed");
-      const data = await response.json();
+      const res = await apiGet("/api/messages/" + currentUser.id + "/" + user.id);
+      if (!res.ok) throw new Error(res.data.error || "History load failed");
+      const data = res.data;
       const messages = Array.isArray(data) ? data : data.messages || [];
 
       // Agar history aate-aate user ne dusri chat khol li, to ye purana jawab ignore karo
@@ -1238,7 +1516,7 @@ document.addEventListener("DOMContentLoaded", () => {
       renderUserList();
     } catch (error) {
       if (activeChat && Number(activeChat.id) === Number(requestedId)) {
-        showFeedPlaceholder("Could not load messages.");
+        showFeedPlaceholder(error.message || "Could not load messages.");
       }
     }
   }
@@ -1246,6 +1524,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Sidebar se kisi user par click: use active chat partner banao.
   function selectChat(user) {
     if (typeof cancelActiveRecording === "function") cancelActiveRecording();
+    emitTypingStop();
+    hideTypingIndicator();
     activeChat = user;
     activeGroup = null;
     activeChatType = "private";
@@ -1271,6 +1551,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Login ya server-verified session restoration ke baad ye chalta hai.
   function startSession(user) {
     currentUser = user;
+    hasConnectedOnce = false;
 
     // State reset karo (pichle user ka data bacha na rahe)
     activeChat = null;
@@ -1278,18 +1559,17 @@ document.addEventListener("DOMContentLoaded", () => {
     activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
-    myE2eePrivateKey = null;
-    peerSharedKeys.clear();
-    peerE2eeReady.clear();
-    decryptedMessageCache.clear();
-    Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
-    Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
-    searchInput.value = "";
     userGroups = [];
     myE2eePrivateKey = null;
     peerSharedKeys.clear();
     peerE2eeReady.clear();
     decryptedMessageCache.clear();
+    Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
+    Object.keys(lastGroupMessages).forEach((key) => delete lastGroupMessages[key]);
+    Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
+    Object.keys(groupUnreadCounts).forEach((key) => delete groupUnreadCounts[key]);
+    searchInput.value = "";
+    hideTypingIndicator();
 
     // Dashboard dikhao
     myName.textContent = user.username;
@@ -1304,7 +1584,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     socket.connect();
 
-    ensureMyE2eeKeys(user);
+    e2eeInitPromise = ensureMyE2eeKeys(user);
     loadUsers(); // sidebar me baaki users laao
     loadUserGroups();
   }
@@ -1312,6 +1592,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // Logout par: socket band, state clear, localStorage clear, login screen.
   async function endSession() {
     shouldSendRecording = false;
+    emitTypingStop();
+    hideTypingIndicator();
+    hasConnectedOnce = false;
     if (typeof mediaRecorder !== "undefined" && mediaRecorder && mediaRecorder.state !== "inactive") {
       mediaRecorder.stop();
     }
@@ -1319,6 +1602,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof stopCameraStream === "function") stopCameraStream();
     if (cameraDialog && cameraDialog.open) cameraDialog.close();
     if (typeof cleanupCallState === "function") cleanupCallState();
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    resetActiveSpeechState();
 
     socket.disconnect(); // WebSocket connection band; server is user ko offline maan lega
 
@@ -1328,10 +1615,16 @@ document.addEventListener("DOMContentLoaded", () => {
     activeChatType = null;
     allUsers = [];
     onlineUserIds = [];
+    userGroups = [];
     myE2eePrivateKey = null;
+    e2eeInitPromise = Promise.resolve();
     peerSharedKeys.clear();
     peerE2eeReady.clear();
     decryptedMessageCache.clear();
+    Object.keys(lastMessages).forEach((key) => delete lastMessages[key]);
+    Object.keys(lastGroupMessages).forEach((key) => delete lastGroupMessages[key]);
+    Object.keys(unreadCounts).forEach((key) => delete unreadCounts[key]);
+    Object.keys(groupUnreadCounts).forEach((key) => delete groupUnreadCounts[key]);
 
     clearUser(); // localStorage se user hatao
     conversationList.textContent = "";
@@ -1359,12 +1652,64 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  let hasShownDisconnectNotice = false;
+
   // "connect": socket server se jud gaya (pehli baar ya network tootne ke baad auto-reconnect par).
   // Reconnect par server purani mapping bhool chuka hota hai, isliye dobara register karna zaroori hai.
   socket.on("connect", () => {
+    const isReconnect = hasConnectedOnce;
+    hasConnectedOnce = true;
+    hasShownDisconnectNotice = false;
     setConnectionStatus("connected");
     if (currentUser) {
       socket.emit("register_user", currentUser.id);
+      if (isReconnect) {
+        loadUsers();
+        loadUserGroups();
+        if (activeChatType === "private" && activeChat) {
+          loadHistory(activeChat);
+        } else if (activeChatType === "group" && activeGroup) {
+          selectGroupChat(activeGroup);
+        }
+      }
+    }
+  });
+
+  socket.on("user_public_key_updated", (data) => {
+    const uid = data && Number(data.userId);
+    if (!uid) return;
+    peerSharedKeys.delete(uid);
+    peerE2eeReady.delete(uid);
+    if (activeChatType === "private" && activeChat && Number(activeChat.id) === uid) {
+      getOrDeriveSharedKey(uid, true).then(() => {
+        if (activeChat && Number(activeChat.id) === uid) updateChatHeader();
+      });
+    }
+  });
+
+  socket.on("chat_cleared", (data) => {
+    const peerId = data && Number(data.peerUserId);
+    if (!peerId) return;
+    delete lastMessages[peerId];
+    updateUserLastMessageTime(peerId, null);
+    renderUserList();
+    if (activeChatType === "private" && activeChat && Number(activeChat.id) === peerId) {
+      showFeedPlaceholder("No messages yet. Say hi!");
+    }
+  });
+
+  socket.on("typing_status", (data) => {
+    if (!data || !currentUser || Number(data.user_id) === Number(currentUser.id)) return;
+    if (data.chat_type === "private") {
+      if (activeChatType === "private" && activeChat && Number(activeChat.id) === Number(data.user_id)) {
+        if (data.is_typing) showTypingIndicator("typing");
+        else hideTypingIndicator();
+      }
+    } else if (data.chat_type === "group") {
+      if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(data.group_id)) {
+        if (data.is_typing) showTypingIndicator(`${data.username || "Someone"} is typing`);
+        else hideTypingIndicator();
+      }
     }
   });
 
@@ -1374,8 +1719,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   socket.on("connect_error", (error) => {
     setConnectionStatus("reconnecting");
-    showNotice(error.message === "Authentication required." ? "Please log in to connect." : "Connection lost. Trying to reconnect...", "error");
-    if (error.message === "Authentication required." && currentUser) endSession();
+    if (error.message === "Authentication required.") {
+      showNotice("Please log in to connect.", "error");
+      if (currentUser) endSession();
+      return;
+    }
+    if (!hasShownDisconnectNotice) {
+      hasShownDisconnectNotice = true;
+      showNotice("Connection lost. Trying to reconnect...", "error");
+    }
   });
 
   socket.on("session_expired", (data) => {
@@ -1430,6 +1782,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const isOpenChat = activeChatType === "private" && activeChat && Number(activeChat.id) === Number(fromId);
 
     if (isOpenChat) {
+      hideTypingIndicator();
+      updateChatHeader();
       // Wahi chat khuli hai to seedha bubble add karo (real-time) aur read mark bhejo
       addMessageBubble(msg, "received");
       if (socket.connected) {
@@ -1516,6 +1870,25 @@ document.addEventListener("DOMContentLoaded", () => {
       editedEl.textContent = "(edited)";
       meta.insertBefore(editedEl, meta.firstChild);
     }
+
+    if (!bubble.nextElementSibling && currentUser) {
+      const isSelf = bubble.classList.contains("sent");
+      const previewText = messagePreview(displayMessage);
+      if (data.chat_type === "group" && data.group_id) {
+        const prefix = isSelf ? "You: " : "";
+        if (lastGroupMessages[data.group_id]) {
+          lastGroupMessages[data.group_id].text = prefix + previewText;
+          renderUserList();
+        }
+      } else if (data.chat_type === "private") {
+        const peerId = Number(data.sender_id) === Number(currentUser.id) ? data.receiver_id : data.sender_id;
+        const prefix = isSelf ? "You: " : "";
+        if (lastMessages[peerId]) {
+          lastMessages[peerId].text = prefix + previewText;
+          renderUserList();
+        }
+      }
+    }
   });
 
   socket.on("message_deleted", (data) => {
@@ -1526,7 +1899,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const deletedEl = renderMessageContent("", true);
     const editForm = bubble.querySelector(".message-edit-form");
-    const oldContent = bubble.querySelector(".message-text, .file-message");
+    const oldContent = bubble.querySelector(".message-text, .file-message, .audio-message");
     if (editForm) {
       editForm.replaceWith(deletedEl);
     } else if (oldContent) {
@@ -1543,11 +1916,47 @@ document.addEventListener("DOMContentLoaded", () => {
     if (edited) edited.remove();
     const status = bubble.querySelector(".message-status");
     if (status) status.remove();
+
+    if (!bubble.nextElementSibling && currentUser) {
+      const deletedPreview = "This message was deleted";
+      if (data.chat_type === "group" && data.group_id && lastGroupMessages[data.group_id]) {
+        lastGroupMessages[data.group_id].text = deletedPreview;
+        renderUserList();
+      } else if (data.chat_type === "private" && activeChat) {
+        if (lastMessages[activeChat.id]) {
+          lastMessages[activeChat.id].text = deletedPreview;
+          renderUserList();
+        }
+      }
+    }
   });
 
   // ----------------------------------------------------------
   // 8. MESSAGE BHEJNA (send_private_message emit)
   // ----------------------------------------------------------
+  let typingStopTimer = null;
+  if (messageInput) {
+    messageInput.addEventListener("input", () => {
+      if (!currentUser || !socket.connected) return;
+      const isGroupChat = activeChatType === "group" && activeGroup && !activeChat;
+      const isPrivateChat = activeChatType === "private" && activeChat && !activeGroup;
+      if (!isGroupChat && !isPrivateChat) return;
+
+      const now = Date.now();
+      if (!isCurrentlyTyping || now - lastTypingEmitAt > 1500) {
+        isCurrentlyTyping = true;
+        lastTypingEmitAt = now;
+        if (isPrivateChat) {
+          socket.emit("typing_start", { chat_type: "private", receiver_id: activeChat.id });
+        } else {
+          socket.emit("typing_start", { chat_type: "group", group_id: activeGroup.id });
+        }
+      }
+      clearTimeout(typingStopTimer);
+      typingStopTimer = setTimeout(emitTypingStop, 2000);
+    });
+  }
+
   messageForm.addEventListener("submit", async (event) => {
     event.preventDefault(); // page reload rokna
 
@@ -1563,50 +1972,83 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    clearTimeout(typingStopTimer);
+    emitTypingStop();
     messageInput.value = "";
     messageInput.focus();
 
+    const handleAck = (ack) => {
+      if (ack && ack.ok === false) {
+        showNotice(ack.error || "Message could not be sent.", "error");
+      }
+    };
+
     // 1. Agar Group Chat open hai
     if (isGroupChat) {
-      socket.emit("send_group_message", {
-        group_id: activeGroup.id,
-        sender_id: currentUser.id,
-        message: text
-      });
-    } 
+      socket.emit(
+        "send_group_message",
+        {
+          group_id: activeGroup.id,
+          sender_id: currentUser.id,
+          message: text,
+        },
+        handleAck
+      );
+    }
     // 2. Agar Private One-to-One Chat open hai (encrypt with AES-GCM when peer key exists)
     else if (isPrivateChat) {
       const targetId = activeChat.id;
       const encrypted = await encryptTextForPeer(targetId, text);
+      if (!socket.connected) {
+        messageInput.value = text;
+        showNotice("Connection dropped before sending. Please retry.", "error");
+        return;
+      }
       if (encrypted) {
-        socket.emit("send_private_message", {
-          sender_id: currentUser.id,
-          receiver_id: targetId,
-          content: encrypted.content,
-          iv: encrypted.iv,
-          isEncrypted: true,
-        });
+        socket.emit(
+          "send_private_message",
+          {
+            sender_id: currentUser.id,
+            receiver_id: targetId,
+            content: encrypted.content,
+            iv: encrypted.iv,
+            isEncrypted: true,
+          },
+          handleAck
+        );
       } else {
-        socket.emit("send_private_message", {
-          sender_id: currentUser.id,
-          receiver_id: targetId,
-          message: text,
-        });
+        socket.emit(
+          "send_private_message",
+          {
+            sender_id: currentUser.id,
+            receiver_id: targetId,
+            message: text,
+          },
+          handleAck
+        );
       }
     }
   });
 
   // Group message receive hone par
   socket.on("receive_group_message", (msg) => {
+    const isSelf = currentUser && Number(msg.sender_id) === Number(currentUser.id);
+    const senderPrefix = isSelf ? "You: " : `${msg.sender_name || "Member"}: `;
+    setLastGroupMessage(msg.group_id, senderPrefix + messagePreview(msg), msg.created_at);
     updateGroupLastMessageTime(msg.group_id, msg.created_at);
-    renderUserList();
-    if (activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(msg.group_id)) {
-      const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
+
+    const isOpenGroup = activeChatType === "group" && activeGroup && Number(activeGroup.id) === Number(msg.group_id);
+    if (isOpenGroup) {
+      if (!isSelf) hideTypingIndicator();
+      const type = isSelf ? "sent" : "received";
       addGroupMessageBubble(msg, type);
       if (type === "received" && socket.connected) {
         socket.emit("mark_group_messages_read", { group_id: msg.group_id });
       }
+    } else if (!isSelf) {
+      groupUnreadCounts[msg.group_id] = (groupUnreadCounts[msg.group_id] || 0) + 1;
     }
+    renderUserList();
   });
 
   socket.on("group_messages_delivered", (data) => {
@@ -1760,13 +2202,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const targetUserId = activeChat.id;
       try {
         clearChatBtn.disabled = true;
-        const response = await fetch(`/api/messages/${currentUser.id}/${targetUserId}`, {
-          method: "DELETE",
-          credentials: "same-origin",
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          throw new Error(data.error || "Could not clear chat.");
+        const res = await apiDelete(`/api/messages/${currentUser.id}/${targetUserId}`);
+        if (!res.ok) {
+          throw new Error(res.data.error || "Could not clear chat.");
         }
 
         delete lastMessages[targetUserId];
@@ -1800,12 +2238,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const targetUserId = activeChat.id;
       try {
         removeContactBtn.disabled = true;
-        const response = await fetch(`/api/contacts/${currentUser.id}/${targetUserId}`, {
-          method: "DELETE",
-          credentials: "same-origin",
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || "Could not remove contact.");
+        const res = await apiDelete(`/api/contacts/${currentUser.id}/${targetUserId}`);
+        if (!res.ok) throw new Error(res.data.error || "Could not remove contact.");
 
         allUsers = allUsers.filter((u) => Number(u.id) !== Number(targetUserId));
         delete lastMessages[targetUserId];
@@ -1841,12 +2275,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
     try {
       const [membersRes, usersRes] = await Promise.all([
-        fetch(`/api/groups/${groupId}/members`, { credentials: "same-origin" }),
-        fetch("/api/users", { credentials: "same-origin" }),
+        apiGet(`/api/groups/${groupId}/members`),
+        apiGet("/api/users"),
       ]);
-      if (!membersRes.ok) throw new Error("Failed to load group members.");
-      const membersData = await membersRes.json();
-      const allRegisteredUsers = usersRes.ok ? await usersRes.json() : [];
+      if (!membersRes.ok) throw new Error(membersRes.data.error || "Failed to load group members.");
+      const membersData = membersRes.data;
+      const allRegisteredUsers = usersRes.ok ? usersRes.data : [];
 
       const group = membersData.group || activeGroup;
       const members = Array.isArray(membersData.members) ? membersData.members : [];
@@ -1884,12 +2318,8 @@ document.addEventListener("DOMContentLoaded", () => {
             if (!window.confirm(`Remove ${member.username} from "${group.name}"?`)) return;
             removeBtn.disabled = true;
             try {
-              const res = await fetch(`/api/groups/${groupId}/members/${member.id}`, {
-                method: "DELETE",
-                credentials: "same-origin",
-              });
-              const data = await res.json().catch(() => ({}));
-              if (!res.ok) throw new Error(data.error || "Could not remove member.");
+              const res = await apiDelete(`/api/groups/${groupId}/members/${member.id}`);
+              if (!res.ok) throw new Error(res.data.error || "Could not remove member.");
               showNotice(`${member.username} removed from group.`, "success");
               await loadManageGroupModal();
             } catch (err) {
@@ -1990,12 +2420,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const targetGroupId = activeGroup.id;
       try {
         leaveGroupBtn.disabled = true;
-        const response = await fetch(`/api/groups/${targetGroupId}/members/${currentUser.id}`, {
-          method: "DELETE",
-          credentials: "same-origin",
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || "Could not leave group.");
+        const res = await apiDelete(`/api/groups/${targetGroupId}/members/${currentUser.id}`);
+        if (!res.ok) throw new Error(res.data.error || "Could not leave group.");
 
         if (socket.connected) {
           socket.emit("leave_group", targetGroupId);
@@ -2041,12 +2467,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     renderContactSearchMessage("Searching...");
     try {
-      const response = await fetch(
-        `/api/users/search?q=${encodeURIComponent(trimmed)}&currentUserId=${encodeURIComponent(currentUser.id)}`,
-        { credentials: "same-origin" }
+      const res = await apiGet(
+        `/api/users/search?q=${encodeURIComponent(trimmed)}&currentUserId=${encodeURIComponent(currentUser.id)}`
       );
-      if (!response.ok) throw new Error("Search failed.");
-      const users = await response.json();
+      if (!res.ok) throw new Error(res.data.error || "Search failed.");
+      const users = res.data;
 
       if (!Array.isArray(users) || users.length === 0) {
         renderContactSearchMessage("No matching users found.");
@@ -2152,20 +2577,26 @@ document.addEventListener("DOMContentLoaded", () => {
     noticeLabel = "File uploaded and shared.",
     transcript = null
   ) {
+    if (!socket.connected) {
+      throw new Error("Server connection is unavailable. Reconnecting...");
+    }
+    if (fileBlob && fileBlob.size > MAX_UPLOAD_BYTES) {
+      throw new Error("File is too large (max 10 MB).");
+    }
+
     const formData = new FormData();
     formData.append("file", fileBlob, fileName);
 
     showNotice("Uploading...", "info");
 
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      credentials: "same-origin",
-      body: formData,
-    });
+    const res = await apiUpload("/api/upload", formData);
+    if (!res.ok) {
+      throw new Error(res.data.error || "Upload failed");
+    }
+    const data = res.data;
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data.error || "Upload failed");
+    if (!socket.connected) {
+      throw new Error("Connection dropped during upload. Please try again.");
     }
 
     const fileMessage = "chat-attachment:" + JSON.stringify({
@@ -2176,20 +2607,34 @@ document.addEventListener("DOMContentLoaded", () => {
       fileType: data.fileType || fileBlob.type || "",
     });
 
+    const handleAck = (ack) => {
+      if (ack && ack.ok === false) {
+        showNotice(ack.error || "Message could not be sent.", "error");
+      }
+    };
+
     if (targetGroup) {
-      socket.emit("send_group_message", {
-        group_id: targetGroup.id,
-        sender_id: currentUser.id,
-        message: fileMessage,
-        transcript: transcript || null,
-      });
+      socket.emit(
+        "send_group_message",
+        {
+          group_id: targetGroup.id,
+          sender_id: currentUser.id,
+          message: fileMessage,
+          transcript: transcript || null,
+        },
+        handleAck
+      );
     } else if (targetChat) {
-      socket.emit("send_private_message", {
-        sender_id: currentUser.id,
-        receiver_id: targetChat.id,
-        message: fileMessage,
-        transcript: transcript || null,
-      });
+      socket.emit(
+        "send_private_message",
+        {
+          sender_id: currentUser.id,
+          receiver_id: targetChat.id,
+          message: fileMessage,
+          transcript: transcript || null,
+        },
+        handleAck
+      );
     }
     showNotice(noticeLabel, "success");
   }
@@ -2202,6 +2647,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const targetGroup = isGroupChat ? activeGroup : null;
     const targetChat = isPrivateChat ? activeChat : null;
     if (!file || (!isGroupChat && !isPrivateChat) || !currentUser) {
+      if (fileInput) fileInput.value = "";
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showNotice("File is too large. Maximum allowed size is 10 MB.", "error");
       if (fileInput) fileInput.value = "";
       return;
     }
@@ -2293,15 +2743,18 @@ document.addEventListener("DOMContentLoaded", () => {
           speechRecognition.continuous = true;
           speechRecognition.interimResults = true;
           speechRecognition.onresult = (event) => {
+            const finals = [];
             let interim = "";
-            for (let i = event.resultIndex; i < event.results.length; i += 1) {
-              const part = event.results[i][0].transcript;
+            for (let i = 0; i < event.results.length; i += 1) {
+              const part = String(event.results[i][0].transcript || "").trim();
+              if (!part) continue;
               if (event.results[i].isFinal) {
-                finalTranscript += (finalTranscript ? " " : "") + part.trim();
+                finals.push(part);
               } else {
-                interim += part;
+                interim += (interim ? " " : "") + part;
               }
             }
+            finalTranscript = finals.join(" ").trim();
             interimTranscript = interim.trim();
           };
           speechRecognition.onerror = () => {};
@@ -2332,6 +2785,17 @@ document.addEventListener("DOMContentLoaded", () => {
         const sendFlag = shouldSendRecording;
         const targetGroup = recordTargetGroup;
         const targetChat = recordTargetChat;
+        const hadSpeechRec = Boolean(speechRecognition);
+        if (speechRecognition) {
+          try {
+            speechRecognition.stop();
+          } catch (e) {
+            // Ignore
+          }
+        }
+        if (sendFlag && hadSpeechRec) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+        }
         const capturedTranscript = [finalTranscript, interimTranscript].filter(Boolean).join(" ").trim();
         stopMicStream();
 
@@ -2565,9 +3029,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
       try {
         createGroupBtn.disabled = true;
-        const usersRes = await fetch("/api/users", { credentials: "same-origin" });
-        if (!usersRes.ok) throw new Error("Users could not be loaded.");
-        const rawUsers = await usersRes.json();
+        const usersRes = await apiGet("/api/users");
+        if (!usersRes.ok) throw new Error(usersRes.data.error || "Users could not be loaded.");
+        const rawUsers = usersRes.data;
         const availableUsers = (Array.isArray(rawUsers) ? rawUsers : [])
           .filter((user) => Number(user.id) !== Number(currentUser.id));
 
@@ -2621,19 +3085,19 @@ document.addEventListener("DOMContentLoaded", () => {
     setLoading(submitGroupBtn, true, "Creating...", "Create Group");
     groupError.textContent = "";
     try {
-      const response = await fetch("/api/groups", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ name, member_ids: memberIds }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Group creation failed.");
+      const res = await apiPost("/api/groups", { name, member_ids: memberIds });
+      if (!res.ok) throw new Error(res.data.error || "Group creation failed.");
+      const data = res.data;
 
       createGroupDialog.close();
       createGroupForm.reset();
       showNotice(`Group "${data.name}" created.`, "success");
-      await loadUserGroups();
+      if (data.group && !userGroups.some((g) => Number(g.id) === Number(data.group.id))) {
+        userGroups.push(data.group);
+        renderUserList();
+      } else {
+        await loadUserGroups();
+      }
     } catch (error) {
       groupError.textContent = error.message || "Group creation failed.";
     } finally {
@@ -2644,9 +3108,9 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadUserGroups() {
     if (!currentUser) return;
     try {
-      const res = await fetch(`/api/users/${currentUser.id}/groups`, { credentials: "same-origin" });
-      if (!res.ok) throw new Error("Groups could not be loaded.");
-      userGroups = await res.json();
+      const res = await apiGet(`/api/users/${currentUser.id}/groups`);
+      if (!res.ok) throw new Error(res.data.error || "Groups could not be loaded.");
+      userGroups = Array.isArray(res.data) ? res.data : [];
       renderUserList();
     } catch (err) {
       showNotice(err.message || "Groups could not be loaded.", "error");
@@ -2655,9 +3119,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function selectGroupChat(group) {
     if (typeof cancelActiveRecording === "function") cancelActiveRecording();
+    emitTypingStop();
+    hideTypingIndicator();
     activeChat = null;
     activeGroup = group;
     activeChatType = "group";
+    groupUnreadCounts[group.id] = 0;
 
     updateChatHeader();
     setInputEnabled(true);
@@ -2666,12 +3133,14 @@ document.addEventListener("DOMContentLoaded", () => {
     chatView.classList.add("chat-open");
     messageInput.focus();
 
-    socket.emit("join_group", group.id);
+    if (socket.connected) {
+      socket.emit("join_group", group.id);
+    }
 
     try {
-      const res = await fetch(`/api/groups/${group.id}/messages`, { credentials: "same-origin" });
-      if (!res.ok) throw new Error("Group messages could not be loaded.");
-      const messages = await res.json();
+      const res = await apiGet(`/api/groups/${group.id}/messages`);
+      if (!res.ok) throw new Error(res.data.error || "Group messages could not be loaded.");
+      const messages = Array.isArray(res.data) ? res.data : [];
 
       if (activeChatType !== "group" || !activeGroup || Number(activeGroup.id) !== Number(group.id)) return;
 
@@ -2685,6 +3154,12 @@ document.addEventListener("DOMContentLoaded", () => {
         const type = Number(msg.sender_id) === Number(currentUser.id) ? "sent" : "received";
         addGroupMessageBubble(msg, type);
       });
+      const lastMsg = messages[messages.length - 1];
+      const prefix = Number(lastMsg.sender_id) === Number(currentUser.id) ? "You: " : `${lastMsg.sender_name || "Member"}: `;
+      setLastGroupMessage(group.id, prefix + messagePreview(lastMsg), lastMsg.created_at);
+      updateGroupLastMessageTime(group.id, lastMsg.created_at);
+      renderUserList();
+
       if (socket.connected) {
         socket.emit("mark_group_messages_read", { group_id: group.id });
       }
@@ -2697,6 +3172,9 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function addGroupMessageBubble(msg, type) {
+    if (msg.id && messageFeed.querySelector(`.message[data-message-id="${msg.id}"][data-chat-type="group"]`)) {
+      return;
+    }
     const placeholder = messageFeed.querySelector(".feed-placeholder");
     if (placeholder) placeholder.remove();
 
@@ -2761,6 +3239,8 @@ document.addEventListener("DOMContentLoaded", () => {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun2.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" },
     ],
   };
 
@@ -2810,11 +3290,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (localVideo) localVideo.srcObject = null;
     if (remoteVideo) remoteVideo.srcObject = null;
+    if (remoteAudio) remoteAudio.srcObject = null;
 
     if (peerConnection) {
       peerConnection.onicecandidate = null;
       peerConnection.ontrack = null;
       peerConnection.onconnectionstatechange = null;
+      peerConnection.oniceconnectionstatechange = null;
       peerConnection.close();
       peerConnection = null;
     }
@@ -2899,20 +3381,42 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (remoteVideo) {
         remoteVideo.srcObject = remoteCallStream;
+        remoteVideo.play().catch(() => {});
       }
+      if (remoteAudio) {
+        remoteAudio.srcObject = remoteCallStream;
+        remoteAudio.play().catch(() => {});
+      }
+    };
+
+    const handleConnected = () => {
+      if (callStatusText) callStatusText.textContent = "Connected";
+      startCallTimer();
+    };
+
+    const handleFailed = () => {
+      showNotice("Call connection failed.", "error");
+      if (callPeerUserId && socket.connected) {
+        socket.emit("call:end", { toUserId: callPeerUserId });
+      }
+      cleanupCallState();
     };
 
     pc.onconnectionstatechange = () => {
       if (!peerConnection) return;
       if (pc.connectionState === "connected") {
-        if (callStatusText) callStatusText.textContent = "Connected";
-        startCallTimer();
+        handleConnected();
       } else if (pc.connectionState === "failed") {
-        showNotice("Call connection failed.", "error");
-        if (callPeerUserId && socket.connected) {
-          socket.emit("call:end", { toUserId: callPeerUserId });
-        }
-        cleanupCallState();
+        handleFailed();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (!peerConnection) return;
+      if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        handleConnected();
+      } else if (pc.iceConnectionState === "failed") {
+        handleFailed();
       }
     };
 
@@ -3021,8 +3525,7 @@ document.addEventListener("DOMContentLoaded", () => {
           toUserId: incoming.fromUserId,
           answer,
         });
-        if (callStatusText) callStatusText.textContent = "Connected";
-        startCallTimer();
+        if (callStatusText) callStatusText.textContent = "Connecting...";
       } catch (err) {
         if (socket.connected) {
           socket.emit("call:end", { toUserId: incoming.fromUserId });
@@ -3145,6 +3648,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   socket.on("call:ended", () => {
     showNotice("Call ended.", "info");
+    cleanupCallState();
+  });
+
+  socket.on("call:answered_elsewhere", () => {
     cleanupCallState();
   });
 

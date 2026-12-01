@@ -180,89 +180,8 @@
           />
         </div>
 
-        <!-- Conversations list (abhi mock data hai, real users aage ke phase me aayenge). -->
-        <ul class="conversation-list" id="conversation-list">
-          <li
-            class="conversation-item active"
-            data-name="Rahul Sharma"
-            data-status="online"
-          >
-            <div class="avatar avatar-blue">
-              R<span class="online-badge"></span>
-            </div>
-            <div class="conversation-info">
-              <div class="conversation-top">
-                <h3>Rahul Sharma</h3>
-                <span class="conversation-time">10:42 AM</span>
-              </div>
-              <p class="conversation-last">Kal lab ke assignment ka kya hua?</p>
-            </div>
-          </li>
-
-          <li
-            class="conversation-item"
-            data-name="Priya Patel"
-            data-status="online"
-          >
-            <div class="avatar avatar-pink">
-              P<span class="online-badge"></span>
-            </div>
-            <div class="conversation-info">
-              <div class="conversation-top">
-                <h3>Priya Patel</h3>
-                <span class="conversation-time">9:15 AM</span>
-              </div>
-              <p class="conversation-last">UML diagrams bhej dena please</p>
-            </div>
-          </li>
-
-          <li
-            class="conversation-item"
-            data-name="Amit Joshi"
-            data-status="offline"
-          >
-            <div class="avatar avatar-green">A</div>
-            <div class="conversation-info">
-              <div class="conversation-top">
-                <h3>Amit Joshi</h3>
-                <span class="conversation-time">Yesterday</span>
-              </div>
-              <p class="conversation-last">Ok done, thanks bhai 👍</p>
-            </div>
-          </li>
-
-          <li
-            class="conversation-item"
-            data-name="CN Project Group"
-            data-status="online"
-          >
-            <div class="avatar avatar-orange">
-              C<span class="online-badge"></span>
-            </div>
-            <div class="conversation-info">
-              <div class="conversation-top">
-                <h3>CN Project Group</h3>
-                <span class="conversation-time">Yesterday</span>
-              </div>
-              <p class="conversation-last">Meeting kal 4 baje library me</p>
-            </div>
-          </li>
-
-          <li
-            class="conversation-item"
-            data-name="Neha Desai"
-            data-status="offline"
-          >
-            <div class="avatar avatar-purple">N</div>
-            <div class="conversation-info">
-              <div class="conversation-top">
-                <h3>Neha Desai</h3>
-                <span class="conversation-time">Mon</span>
-              </div>
-              <p class="conversation-last">Notes mil gaye, thank you!</p>
-            </div>
-          </li>
-        </ul>
+        <!-- Conversations list (JS dynamically populates groups & contacts) -->
+        <ul class="conversation-list" id="conversation-list"></ul>
       </aside>
 
       <!-- ================= RIGHT CHAT AREA ================= -->
@@ -274,17 +193,17 @@
             ←
           </button>
 
-          <div class="avatar avatar-blue" id="chat-avatar">R</div>
+          <div class="avatar avatar-blue" id="chat-avatar">?</div>
 
           <div class="chat-header-info">
             <div class="chat-header-title-row">
-              <h2 id="chat-name">Rahul Sharma</h2>
+              <h2 id="chat-name">Select a chat</h2>
               <span id="e2ee-badge" class="e2ee-badge hidden" title="Messages in this chat are end-to-end encrypted">🔒 End-to-End Encrypted</span>
             </div>
-            <span id="chat-status" class="chat-status online">online</span>
+            <span id="chat-status" class="chat-status"></span>
             <!-- Typing indicator placeholder: abhi hidden hai -->
             <span id="typing-indicator" class="typing-indicator hidden">
-              typing<span class="dots"><i>.</i><i>.</i><i>.</i></span>
+              <span id="typing-text">typing</span><span class="dots"><i>.</i><i>.</i><i>.</i></span>
             </span>
           </div>
 
@@ -344,31 +263,7 @@
         </header>
 
         <!-- Message feed: saare messages yahan scroll honge -->
-        <div class="message-feed" id="message-feed">
-          <div class="date-divider"><span>Today</span></div>
-
-          <div class="message received">
-            <p class="message-text">Hey! Kaise ho? 😊</p>
-            <span class="message-time">10:30 AM</span>
-          </div>
-
-          <div class="message sent">
-            <p class="message-text">Main badhiya, tu bata. Project ka kya scene hai?</p>
-            <span class="message-time">10:32 AM</span>
-          </div>
-
-          <div class="message received">
-            <p class="message-text">
-              Frontend ka layout ban gaya hai, ab Socket.IO lagana hai.
-            </p>
-            <span class="message-time">10:40 AM</span>
-          </div>
-
-          <div class="message received">
-            <p class="message-text">Kal lab ke assignment ka kya hua?</p>
-            <span class="message-time">10:42 AM</span>
-          </div>
-        </div>
+        <div class="message-feed" id="message-feed"></div>
 
         <!-- Message input bar: <form> use kiya hai taaki Enter dabane par bhi message send ho. -->
         <form class="message-input-bar" id="message-form">
@@ -381,7 +276,7 @@
           <button type="button" id="camera-btn" class="media-action-btn" title="Take Snap" aria-label="Take Snap">📷</button>
           <button type="button" id="mic-btn" class="media-action-btn" title="Record Voice Note" aria-label="Record Voice Note">🎤</button>
           <label for="file-input" class="attach-btn" title="Attach File">📎</label>
-          <input type="file" id="file-input" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.webm,.ogg,.mp3,.wav,.m4a" style="display: none;" />
+          <input type="file" id="file-input" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.webm,.ogg,.mp3,.wav,.m4a,.mp4,.aac" style="display: none;" />
           <button type="submit" class="send-btn" title="Send">➤</button>
         </form>
 
@@ -519,6 +414,7 @@
 
     <dialog id="active-call-dialog" class="call-active-dialog">
       <div class="call-active-container">
+        <audio id="remoteAudio" autoplay playsinline></audio>
         <div id="call-video-stage" class="call-video-stage hidden">
           <video id="remoteVideo" autoplay playsinline></video>
           <video id="localVideo" autoplay playsinline muted></video>

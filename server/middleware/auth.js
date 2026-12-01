@@ -1,6 +1,16 @@
 const jwt = require('jsonwebtoken');
 const { get } = require('../db');
 
+const AUTH_CACHE_TTL_MS = 5000;
+const userAuthCache = new Map(); // userId -> { id, username, email, token_version, expiresAt }
+
+function invalidateUserAuthCache(userId) {
+  const id = Number(userId);
+  if (Number.isInteger(id) && id > 0) {
+    userAuthCache.delete(id);
+  }
+}
+
 function getTokenFromCookieHeader(cookieHeader) {
   if (typeof cookieHeader !== 'string') return null;
 
@@ -35,13 +45,27 @@ async function verifyTokenString(token) {
       return { valid: false, error: 'Token version is invalid.' };
     }
 
-    const user = await get(
-      'SELECT id, username, email, token_version FROM users WHERE id = ?',
-      [userId]
-    );
+    const now = Date.now();
+    const cached = userAuthCache.get(userId);
+    let user = cached && cached.expiresAt > now ? cached : null;
 
     if (!user) {
-      return { valid: false, error: 'User not found.' };
+      const row = await get(
+        'SELECT id, username, email, token_version FROM users WHERE id = ?',
+        [userId]
+      );
+      if (!row) {
+        userAuthCache.delete(userId);
+        return { valid: false, error: 'User not found.' };
+      }
+      user = {
+        id: row.id,
+        username: row.username,
+        email: row.email,
+        token_version: Number(row.token_version),
+        expiresAt: now + AUTH_CACHE_TTL_MS,
+      };
+      userAuthCache.set(userId, user);
     }
 
     // JWT me stored tokenVersion aur DB ke current token_version same hona chahiye.
@@ -84,4 +108,5 @@ module.exports = {
   verifyTokenString,
   authenticateToken,
   getTokenFromCookieHeader,
+  invalidateUserAuthCache,
 };

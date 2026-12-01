@@ -5,7 +5,7 @@ const sqlite3 = require('sqlite3').verbose();
 const dbDir = path.join(__dirname, '../database');
 fs.mkdirSync(dbDir, { recursive: true });
 
-const dbPath = path.join(dbDir, 'chat.db');
+const dbPath = process.env.DB_PATH || path.join(dbDir, 'chat.db');
 const db = new sqlite3.Database(dbPath);
 db.configure('busyTimeout', 5000);
 
@@ -81,6 +81,11 @@ const ensureTokenVersionColumn = () => {
     });
   });
 };
+
+let resolveDbReady;
+const dbReady = new Promise((resolve) => {
+  resolveDbReady = resolve;
+});
 
 db.serialize(() => {
   db.run('PRAGMA journal_mode = WAL');
@@ -185,18 +190,20 @@ db.serialize(() => {
   ]).then(() => {
     const indexes = [
       'CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, receiver_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_rev_pair ON messages(receiver_id, sender_id, created_at)',
       'CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(receiver_id, status)',
       'CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id, group_id)',
       'CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id, contact_id)',
     ];
-    indexes.forEach((sql) => {
-      db.run(sql, (idxErr) => {
-        if (idxErr) {
+    Promise.all(
+      indexes.map((sql) =>
+        run(sql).catch((idxErr) => {
           console.error('[DB Index Error]:', idxErr.message);
-        }
-      });
-    });
+        })
+      )
+    ).then(() => resolveDbReady());
   });
 });
 
-module.exports = { db, run, get, all };
+module.exports = { db, run, get, all, dbReady };
